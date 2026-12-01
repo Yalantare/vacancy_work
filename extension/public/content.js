@@ -11,6 +11,32 @@ function allTextsOf(selector, root = document) {
     .filter(Boolean)
 }
 
+function parseCurrentPageVacancy() {
+  const title = textOf('[data-qa="vacancy-title"]') || textOf('h1')
+  const company = textOf('[data-qa="vacancy-company-name"]')
+  const description = textOf('[data-qa="vacancy-description"]') || document.body.innerText.slice(0, 6000)
+  const skills = allTextsOf('[data-qa="skills-element"], [data-qa="bloko-tag__text"]').join(', ')
+  const exp = textOf('[data-qa="vacancy-experience"]')
+  const schedule = textOf('[data-qa="common-employment-text"], [data-qa="vacancy-view-employment-mode"]')
+  const city = textOf('[data-qa="vacancy-view-location"], [data-qa="vacancy-view-raw-address"]')
+  const idMatch = window.location.href.match(/vacancy\/(\d{6,12})/)
+
+  const profileParts = [
+    exp ? `Опыт: ${exp}` : '',
+    schedule ? `Формат: ${schedule}` : '',
+    city ? `Город: ${city}` : ''
+  ].filter(Boolean)
+
+  return {
+    title,
+    company_description: company,
+    responsibilities: description,
+    requirements: skills || description.slice(0, 800),
+    candidate_profile: profileParts.join(' | '),
+    hh_vacancy_id: idMatch ? idMatch[1] : ''
+  }
+}
+
 function parseCurrentPageResume() {
   const selection = window.getSelection()?.toString().trim()
   const fullName =
@@ -104,7 +130,9 @@ function fillMessageOnPage(message) {
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg?.type === 'EXTRACT_RESUME') {
+  if (msg?.type === 'EXTRACT_VACANCY') {
+    sendResponse({ ok: true, data: parseCurrentPageVacancy() })
+  } else if (msg?.type === 'EXTRACT_RESUME') {
     sendResponse({ ok: true, data: parseCurrentPageResume() })
   } else if (msg?.type === 'EXTRACT_RESUME_LIST') {
     sendResponse({ ok: true, items: parseResumeListOnPage() })

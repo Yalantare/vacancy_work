@@ -3,12 +3,14 @@ import { ref, computed, onMounted } from 'vue'
 
 const dict = {
   ru: {
-    subtitle: 'Поиск и скрининг резюме на hh.ru',
+    subtitle: 'Импорт вакансий и скрининг резюме на hh.ru',
     vacancy: 'Вакансия для проверки',
-    noVacancies: 'Нет вакансий (создайте в веб-приложении)',
+    noVacancies: 'Нет вакансий (импортируйте с вкладки ниже)',
+    importVacBtn: '+ Импортировать вакансию с открытой вкладки',
+    vacancyImported: 'Вакансия добавлена:',
     scanBtn: 'Оценить открытое резюме',
-    scanListBtn: 'Оценить список со страницы',
-    scanning: 'Анализируем через DogAI...',
+    scanListBtn: 'Оценить отклики со страницы',
+    scanning: 'Анализируем...',
     batchDone: 'Обработано кандидатов со страницы:',
     listEmpty: 'На странице не найдено карточек списка резюме/откликов',
     fit: 'Подходит',
@@ -27,12 +29,14 @@ const dict = {
     openWebApp: 'Открыть панель HR AI ↗'
   },
   en: {
-    subtitle: 'One-click hh.ru search & screening',
+    subtitle: 'One-click hh.ru vacancy import & screening',
     vacancy: 'Target Vacancy',
-    noVacancies: 'No vacancies yet (create one in web app)',
+    noVacancies: 'No vacancies yet (import from tab below)',
+    importVacBtn: '+ Import Vacancy from Open Tab',
+    vacancyImported: 'Vacancy imported:',
     scanBtn: 'Evaluate Open Resume',
-    scanListBtn: 'Batch Screen Page List',
-    scanning: 'Analyzing via DogAI...',
+    scanListBtn: 'Batch Screen Page Responses',
+    scanning: 'Analyzing...',
     batchDone: 'Candidates screened from page:',
     listEmpty: 'No resume/response list cards found on this page',
     fit: 'Relevant',
@@ -54,12 +58,13 @@ const dict = {
 
 const lang = ref(localStorage.getItem('hrai_ext_lang') || 'ru')
 const t = computed(() => dict[lang.value])
-const apiUrl = ref(localStorage.getItem('hrai_api_url') || 'http://localhost:8000/api')
+const apiUrl = ref(localStorage.getItem('hrai_api_url') || 'http://127.0.0.1:8000/api')
 
 const vacancies = ref([])
 const selectedVacancyId = ref('')
 const loading = ref(false)
 const error = ref('')
+const importedVacTitle = ref('')
 const batchSummary = ref(null)
 const candidate = ref(null)
 const comment = ref('')
@@ -90,6 +95,67 @@ onMounted(async () => {
     error.value = `API недоступен (${apiUrl.value}): ${e.message}`
   }
 })
+
+async function extractVacancyFromActiveTab() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+  if (!tab?.id) throw new Error('Активная вкладка не найдена')
+
+  try {
+    const response = await chrome.tabs.sendMessage(tab.id, { type: 'EXTRACT_VACANCY' })
+    if (response?.ok && response.data?.title) return response.data
+  } catch (_) {}
+
+  const [{ result }] = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: () => {
+      const q = (s) => document.querySelector(s)?.innerText?.trim() || ''
+      const qa = (s) =>
+        Array.from(document.querySelectorAll(s))
+          .map((el) => el.innerText.trim())
+          .filter(Boolean)
+          .join(', ')
+      const title = q('[data-qa="vacancy-title"]') || q('h1')
+      const company = q('[data-qa="vacancy-company-name"]')
+      const desc = q('[data-qa="vacancy-description"]') || document.body.innerText.slice(0, 6000)
+      const skills = qa('[data-qa="skills-element"], [data-qa="bloko-tag__text"]')
+      const exp = q('[data-qa="vacancy-experience"]')
+      const city = q('[data-qa="vacancy-view-location"], [data-qa="vacancy-view-raw-address"]')
+      const idMatch = window.location.href.match(/vacancy\/(\d{6,12})/)
+      return {
+        title,
+        company_description: company,
+        responsibilities: desc,
+        requirements: skills || desc.slice(0, 800),
+        candidate_profile: [exp ? `Опыт: ${exp}` : '', city ? `Город: ${city}` : ''].filter(Boolean).join(' | '),
+        hh_vacancy_id: idMatch ? idMatch[1] : ''
+      }
+    }
+  })
+  return result
+}
+
+async function handleImportVacancyFromTab() {
+  loading.value = true
+  error.value = ''
+  importedVacTitle.value = ''
+  try {
+    const extracted = await extractVacancyFromActiveTab()
+    if (!extracted?.title) {
+      throw new Error('Откройте страницу вакансии (например hh.ru/vacancy/...) и повторите')
+    }
+    const created = await apiFetch('/vacancies', {
+      method: 'POST',
+      body: JSON.stringify({ ...extracted, lang: lang.value })
+    })
+    vacancies.value = await apiFetch('/vacancies')
+    selectedVacancyId.value = created.id
+    importedVacTitle.value = created.title
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    loading.value = false
+  }
+}
 
 async function extractFromActiveTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
@@ -295,6 +361,18 @@ function copy(text, key) {
         <option v-if="!vacancies.length" value="">{{ t.noVacancies }}</option>
         <option v-for="v in vacancies" :key="v.id" :value="v.id">{{ v.title }}</option>
       </select>
+      <button
+        class="btn"
+        style="width: 100%; margin-top: 5px"
+        :disabled="loading"
+        @click="handleImportVacancyFromTab"
+      >
+        {{ t.importVacBtn }}
+      </button>
+    </div>
+
+    <div v-if="importedVacTitle" class="batch-ok" style="margin-bottom: 6px">
+      {{ t.vacancyImported }} <strong>{{ importedVacTitle }}</strong>
     </div>
 
     <div class="actions">
@@ -376,7 +454,7 @@ function copy(text, key) {
     </div>
 
     <div class="foot">
-      <a href="http://localhost:5173" target="_blank">{{ t.openWebApp }}</a>
+      <a href="http://127.0.0.1:5174" target="_blank">{{ t.openWebApp }}</a>
     </div>
   </div>
 </template>

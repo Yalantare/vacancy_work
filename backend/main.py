@@ -5,8 +5,11 @@ import xml.etree.ElementTree as ET
 import zipfile
 from contextlib import asynccontextmanager, suppress
 
+from urllib.parse import urlencode
+
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
 from sqlalchemy import inspect, text
@@ -15,9 +18,10 @@ from sqlalchemy.orm import Session
 import ai_service
 import hh_service
 from database import Base, SessionLocal, engine, ensure_postgres_db_exists, get_db
-from models import Candidate, Vacancy, get_default_templates
+from models import Candidate, HHAuth, Vacancy, get_default_templates
 
 HH_AUTO_SYNC_SECONDS = int(os.getenv("HH_AUTO_SYNC_SECONDS", "120"))
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://127.0.0.1:5174").rstrip("/")
 
 
 def ensure_schema_columns() -> None:
@@ -34,10 +38,10 @@ async def background_hh_sync_loop() -> None:
     """Фоновый воркер: автоматически подгружает отклики с hh.ru для вакансий с auto_sync_hh=True."""
     while True:
         await asyncio.sleep(HH_AUTO_SYNC_SECONDS)
-        if not hh_service.has_hh_token():
-            continue
         db = SessionLocal()
         try:
+            if not hh_service.get_hh_status_info(db)["hh_token_configured"]:
+                continue
             vacancies = (
                 db.query(Vacancy)
                 .filter(Vacancy.auto_sync_hh.is_(True), Vacancy.hh_vacancy_id != "")
@@ -169,9 +173,8 @@ class HHImportRequest(BaseModel):
     url_or_id: str
 
 
-class HHSearchRequest(BaseModel):
-    query: str = ""
-    per_page: int = 10
+class VacancyParseTextRequest(BaseModel):
+    raw_text: str
     lang: str = "ru"
 
 
@@ -267,7 +270,7 @@ async def process_and_save_candidate(
     if verdict == "reject" and vacancy.auto_reject:
         status = "rejected"
         if hh_negotiation_id:
-            await hh_service.send_hh_status(hh_negotiation_id, "rejected", outreach)
+            await hh_service.send_hh_status(db, hh_negotiation_id, "rejected", outreach, eval_res["contacts"])
 
     candidate = Candidate(
         vacancy_id=vacancy.id,
@@ -291,7 +294,7 @@ async def process_and_save_candidate(
 
 
 async def _sync_vacancy_from_hh(db: Session, vacancy: Vacancy, lang: str = "ru") -> list[dict]:
-    items = await hh_service.fetch_hh_negotiations(vacancy.hh_vacancy_id)
+    items = await hh_service.fetch_hh_negotiations(db, vacancy.hh_vacancy_id)
     existing_ids = {c.hh_negotiation_id for c in vacancy.candidates if c.hh_negotiation_id}
     added = []
     for item in items:
@@ -315,12 +318,12 @@ async def _sync_vacancy_from_hh(db: Session, vacancy: Vacancy, lang: str = "ru")
 
 
 @app.get("/api/health")
-def health_check():
+def health_check(db: Session = Depends(get_db)):
     return {
         "status": "ok",
         "dogai_configured": ai_service.is_dogai_configured(),
-        "dogai_model": ai_service.DOGAI_MODEL,
-        "hh_token_configured": hh_service.has_hh_token(),
+        "dogai_model": ai_service.get_dogai_model(),
+        **hh_service.get_hh_status_info(db),
         "default_templates": {
             "ru": get_default_templates("ru"),
             "en": get_default_templates("en"),
@@ -328,10 +331,46 @@ def health_check():
     }
 
 
-@app.post("/api/hh/import-vacancy")
-async def import_hh_vacancy(payload: HHImportRequest):
+@app.get("/api/hh/oauth/url")
+def get_hh_oauth_url():
     try:
-        return await hh_service.fetch_hh_vacancy(payload.url_or_id)
+        return {"url": hh_service.build_oauth_authorize_url()}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/hh/oauth/callback")
+async def hh_oauth_callback(code: str = "", error: str = "", db: Session = Depends(get_db)):
+    target = os.getenv("FRONTEND_URL", FRONTEND_URL).rstrip("/")
+    if error or not code:
+        qs = urlencode({"hh_error": error or "no_code"})
+        return RedirectResponse(f"{target}/?{qs}")
+    try:
+        await hh_service.exchange_code_for_token(db, code)
+        return RedirectResponse(f"{target}/?hh_connected=1")
+    except Exception as exc:
+        qs = urlencode({"hh_error": str(exc)})
+        return RedirectResponse(f"{target}/?{qs}")
+
+
+@app.post("/api/hh/oauth/logout")
+def hh_oauth_logout(db: Session = Depends(get_db)):
+    hh_service.clear_hh_auth(db)
+    return hh_service.get_hh_status_info(db)
+
+
+@app.post("/api/hh/import-vacancy")
+async def import_hh_vacancy(payload: HHImportRequest, db: Session = Depends(get_db)):
+    try:
+        return await hh_service.fetch_hh_vacancy(db, payload.url_or_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/vacancies/parse-text")
+async def parse_vacancy_from_text(payload: VacancyParseTextRequest):
+    try:
+        return await ai_service.parse_raw_vacancy_text(payload.raw_text, lang=payload.lang)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -531,51 +570,6 @@ async def sync_hh_responses(vacancy_id: int, lang: str = "ru", db: Session = Dep
     return {"added_count": len(added), "candidates": added}
 
 
-@app.post("/api/vacancies/{vacancy_id}/search-hh")
-async def search_hh_candidates(
-    vacancy_id: int,
-    payload: HHSearchRequest,
-    db: Session = Depends(get_db),
-):
-    vacancy = db.query(Vacancy).filter(Vacancy.id == vacancy_id).first()
-    if not vacancy:
-        raise HTTPException(status_code=404, detail="Вакансия не найдена")
-
-    query = payload.query.strip()
-    if not query:
-        top_filters = " ".join((vacancy.ai_filters or [])[:4])
-        query = f"{vacancy.title} {top_filters}".strip()
-
-    try:
-        items = await hh_service.search_hh_resumes(query, per_page=payload.per_page)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    existing_urls = {
-        (c.contacts or {}).get("hh_url")
-        for c in vacancy.candidates
-        if (c.contacts or {}).get("hh_url")
-    }
-
-    added = []
-    for item in items:
-        hh_url = (item.get("contacts") or {}).get("hh_url")
-        if hh_url and hh_url in existing_urls:
-            continue
-        cand = await process_and_save_candidate(
-            db=db,
-            vacancy=vacancy,
-            resume_text=item["resume_text"],
-            full_name=item["full_name"],
-            contacts=item["contacts"],
-            source="hh_search",
-            lang=payload.lang,
-        )
-        added.append(serialize_candidate(cand))
-
-    return {"query": query, "added_count": len(added), "candidates": added}
-
-
 @app.put("/api/candidates/{candidate_id}")
 async def update_candidate(candidate_id: int, payload: CandidateUpdate, db: Session = Depends(get_db)):
     candidate = db.query(Candidate).filter(Candidate.id == candidate_id).first()
@@ -591,9 +585,11 @@ async def update_candidate(candidate_id: int, payload: CandidateUpdate, db: Sess
     hh_sent = False
     if send_to_hh and candidate.hh_negotiation_id and candidate.status in ("invited", "rejected"):
         hh_sent = await hh_service.send_hh_status(
+            db,
             candidate.hh_negotiation_id,
             candidate.status,
             candidate.outreach_message,
+            candidate.contacts or {},
         )
 
     db.commit()

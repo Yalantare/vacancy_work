@@ -54,6 +54,21 @@ def get_default_templates(lang: str = "ru") -> dict:
     }
 
 
+class HHAuth(Base):
+    """Хранение OAuth2 токенов работодателя и бессрочного токена приложения hh.ru."""
+    __tablename__ = "hh_auth"
+
+    id = Column(Integer, primary_key=True, index=True)
+    access_token = Column(Text, default="")
+    refresh_token = Column(Text, default="")
+    expires_at = Column(DateTime, nullable=True)
+    app_token = Column(Text, default="")
+    account_name = Column(String(255), default="")
+    employer_id = Column(String(64), default="")
+    manager_id = Column(String(64), default="")
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
 class Vacancy(Base):
     __tablename__ = "vacancies"
 
@@ -93,8 +108,8 @@ class Candidate(Base):
     vacancy_id = Column(Integer, ForeignKey("vacancies.id", ondelete="CASCADE"), nullable=False)
 
     full_name = Column(String(255), nullable=False)
-    contacts = Column(JSON, default=dict)  # phone, email, telegram, whatsapp, hh_url
-    source = Column(String(50), default="manual")  # manual | file | extension | hh | hh_search
+    contacts = Column(JSON, default=dict)  # phone, email, telegram, whatsapp, hh_url, hh_chat_id
+    source = Column(String(50), default="manual")  # manual | file | extension | hh
     hh_negotiation_id = Column(String(64), default="")
     resume_text = Column(Text, nullable=False)
 

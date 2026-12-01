@@ -11,7 +11,7 @@ function setLang(l) {
   localStorage.setItem('hrai_lang', l)
 }
 
-const health = ref({ dogai_configured: false })
+const health = ref({ dogai_configured: false, hh_oauth_ready: false, hh_token_configured: false, hh_account: '' })
 const vacancies = ref([])
 const activeVacancy = ref(null)
 const loading = ref(false)
@@ -20,6 +20,8 @@ const errorMsg = ref('')
 // Создание вакансии
 const showNewForm = ref(false)
 const hhImportInput = ref('')
+const showRawParser = ref(false)
+const rawVacancyText = ref('')
 const vacForm = ref({
   title: '',
   company_description: '',
@@ -38,8 +40,6 @@ const editFiltersText = ref('')
 
 const showTemplates = ref(false)
 const showResumeBox = ref(false)
-const showSearchHh = ref(false)
-const hhSearchQuery = ref('')
 
 const resumeInputName = ref('')
 const resumeInputText = ref('')
@@ -49,6 +49,13 @@ const copiedId = ref('')
 let pollTimer = null
 
 onMounted(async () => {
+  const params = new URLSearchParams(window.location.search)
+  if (params.get('hh_error')) {
+    errorMsg.value = `hh.ru OAuth: ${params.get('hh_error')}`
+    window.history.replaceState({}, '', window.location.pathname)
+  } else if (params.get('hh_connected')) {
+    window.history.replaceState({}, '', window.location.pathname)
+  }
   try {
     health.value = await api.health()
     await loadVacancies()
@@ -85,16 +92,31 @@ async function selectVacancy(id) {
   showEditVacancy.value = false
   activeVacancy.value = await api.getVacancy(id)
   syncEditStrings()
-  hhSearchQuery.value = [
-    activeVacancy.value.title,
-    ...(activeVacancy.value.ai_filters || []).slice(0, 3)
-  ].join(' ')
 }
 
 function syncEditStrings() {
   if (!activeVacancy.value) return
   editThesesText.value = (activeVacancy.value.ai_theses || []).join('\n')
   editFiltersText.value = (activeVacancy.value.ai_filters || []).join('\n')
+}
+
+async function handleHhLogin() {
+  errorMsg.value = ''
+  try {
+    const { url } = await api.getHhOauthUrl()
+    window.location.href = url
+  } catch (e) {
+    errorMsg.value = e.message
+  }
+}
+
+async function handleHhLogout() {
+  try {
+    const st = await api.logoutHh()
+    Object.assign(health.value, st)
+  } catch (e) {
+    errorMsg.value = e.message
+  }
 }
 
 async function handleImportHh() {
@@ -104,6 +126,26 @@ async function handleImportHh() {
   try {
     const imported = await api.importHhVacancy(hhImportInput.value)
     Object.assign(vacForm.value, imported)
+  } catch (e) {
+    errorMsg.value = e.message
+    showRawParser.value = true
+  } finally {
+    loading.value = false
+  }
+}
+
+async function handleParseRawVacancy() {
+  if (!rawVacancyText.value.trim()) return
+  loading.value = true
+  errorMsg.value = ''
+  try {
+    const parsed = await api.parseVacancyText(rawVacancyText.value, lang.value)
+    Object.assign(vacForm.value, parsed)
+    const idMatch = hhImportInput.value.match(/vacancy\/(\d{6,12})/) || rawVacancyText.value.match(/vacancy\/(\d{6,12})/)
+    if (idMatch && !vacForm.value.hh_vacancy_id) {
+      vacForm.value.hh_vacancy_id = idMatch[1]
+    }
+    showRawParser.value = false
   } catch (e) {
     errorMsg.value = e.message
   } finally {
@@ -274,26 +316,6 @@ async function handleSyncHh() {
   }
 }
 
-async function handleSearchHh() {
-  if (!activeVacancy.value) return
-  loading.value = true
-  errorMsg.value = ''
-  try {
-    await api.searchHh(activeVacancy.value.id, {
-      query: hhSearchQuery.value,
-      per_page: 10,
-      lang: lang.value
-    })
-    showSearchHh.value = false
-    await selectVacancy(activeVacancy.value.id)
-    await loadVacancies()
-  } catch (e) {
-    errorMsg.value = e.message
-  } finally {
-    loading.value = false
-  }
-}
-
 function toggleEditContacts(cand) {
   cand.contacts = cand.contacts || { phone: '', email: '', telegram: '', whatsapp: '', hh_url: '' }
   editingContactsId.value = editingContactsId.value === cand.id ? null : cand.id
@@ -401,6 +423,17 @@ function emailHref(cand) {
         <span>{{ t.appSub }}</span>
       </div>
       <div class="top-right">
+        <span v-if="health.hh_token_configured" class="status-pill ok">
+          hh.ru: {{ health.hh_account || 'OK' }}
+          <button
+            style="background: none; border: none; cursor: pointer; margin-left: 4px; color: inherit"
+            :title="t.hhDisconnectTitle"
+            @click="handleHhLogout"
+          >✕</button>
+        </span>
+        <button v-else-if="health.hh_oauth_ready" class="btn" @click="handleHhLogin">
+          {{ t.hhConnectBtn }}
+        </button>
         <span class="status-pill" :class="health.dogai_configured ? 'ok' : 'demo'">
           {{ health.dogai_configured ? t.dogaiOnline : t.dogaiDemo }}
         </span>
@@ -452,6 +485,23 @@ function emailHref(cand) {
             <button class="btn" :disabled="loading" @click="handleImportHh">
               {{ t.importHhBtn }}
             </button>
+            <button class="btn" type="button" @click="showRawParser = !showRawParser">
+              {{ t.rawVacancyToggle }}
+            </button>
+          </div>
+
+          <div v-if="showRawParser" class="sub-box form-grid" style="margin-bottom: 14px">
+            <textarea
+              v-model="rawVacancyText"
+              rows="5"
+              :placeholder="t.rawVacancyPlaceholder"
+            ></textarea>
+            <div class="row">
+              <button class="btn btn-primary" :disabled="loading || !rawVacancyText.trim()" @click="handleParseRawVacancy">
+                {{ t.parseRawBtn }}
+              </button>
+              <button class="btn" type="button" @click="showRawParser = false">{{ t.cancelBtn }}</button>
+            </div>
           </div>
 
           <div class="form-grid">
@@ -624,24 +674,7 @@ function emailHref(cand) {
                 <button class="btn" :disabled="loading" @click="handleSyncHh">
                   {{ t.syncHh }}
                 </button>
-                <button class="btn" @click="showSearchHh = !showSearchHh">
-                  {{ t.searchHhBtn }}
-                </button>
               </div>
-            </div>
-
-            <!-- Поиск по базе резюме hh.ru -->
-            <div v-if="showSearchHh" class="sub-box row">
-              <input
-                v-model="hhSearchQuery"
-                type="text"
-                :placeholder="t.searchPlaceholder"
-                style="flex: 1"
-              />
-              <button class="btn btn-primary" :disabled="loading" @click="handleSearchHh">
-                {{ t.runSearchBtn }}
-              </button>
-              <button class="btn" @click="showSearchHh = false">{{ t.cancelBtn }}</button>
             </div>
 
             <!-- Ручная вставка текста резюме -->

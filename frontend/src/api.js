@@ -1,4 +1,4 @@
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000/api'
+const API_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api'
 
 async function request(path, options = {}) {
   const res = await fetch(`${API_URL}${path}`, {
@@ -23,6 +23,10 @@ export const api = {
   deleteVacancy: (id) => request(`/vacancies/${id}`, { method: 'DELETE' }),
   importHhVacancy: (urlOrId) =>
     request('/hh/import-vacancy', { method: 'POST', body: JSON.stringify({ url_or_id: urlOrId }) }),
+  parseVacancyText: (rawText, lang) =>
+    request('/vacancies/parse-text', { method: 'POST', body: JSON.stringify({ raw_text: rawText, lang }) }),
+  getHhOauthUrl: () => request('/hh/oauth/url'),
+  logoutHh: () => request('/hh/oauth/logout', { method: 'POST' }),
 
   addCandidate: (vacancyId, payload) =>
     request(`/vacancies/${vacancyId}/candidates`, { method: 'POST', body: JSON.stringify(payload) }),
@@ -38,9 +42,6 @@ export const api = {
 
   syncHh: (vacancyId, lang) =>
     request(`/vacancies/${vacancyId}/sync-hh?lang=${lang}`, { method: 'POST' }),
-
-  searchHh: (vacancyId, payload) =>
-    request(`/vacancies/${vacancyId}/search-hh`, { method: 'POST', body: JSON.stringify(payload) }),
 
   updateCandidate: (id, payload) =>
     request(`/candidates/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),

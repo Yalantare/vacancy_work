@@ -1,16 +1,37 @@
 import json
 import os
 import re
+from pathlib import Path
+
 import httpx
 from dotenv import load_dotenv
 
-load_dotenv()
+ENV_PATH = Path(__file__).resolve().parent / ".env"
+FALLBACK_DOGAI_MODELS = ("deepseek-v4.1-flash", "deepseek-v4-flash", "gpt-5.5", "gemini-3.8-flash")
 
-DOGAI_BASE_URL = os.getenv("DOGAI_BASE_URL", "https://api.dogai.ru/v1").rstrip("/")
-DOGAI_MODEL = os.getenv("DOGAI_MODEL", "deepseek-chat")
+
+def _reload_env() -> None:
+    if ENV_PATH.exists():
+        load_dotenv(ENV_PATH, override=True)
+
+
+def get_dogai_base_url() -> str:
+    _reload_env()
+    raw = os.getenv("DOGAI_BASE_URL", "https://api.dogai.ru/v1").strip().rstrip("/")
+    if raw.endswith("/chat/completions"):
+        raw = raw[: -len("/chat/completions")].rstrip("/")
+    if not raw.endswith("/v1"):
+        raw = f"{raw}/v1"
+    return raw
+
+
+def get_dogai_model() -> str:
+    _reload_env()
+    return os.getenv("DOGAI_MODEL", "deepseek-v4.1-flash").strip() or "deepseek-v4.1-flash"
 
 
 def get_dogai_key() -> str:
+    _reload_env()
     key = os.getenv("DOGAI_API_KEY", "").strip()
     if not key or key == "your_dogai_api_key_here":
         return ""
@@ -35,31 +56,97 @@ def _extract_json(text: str) -> dict:
 
 async def _call_dogai(system_prompt: str, user_prompt: str, json_mode: bool = True) -> str:
     api_key = get_dogai_key()
-    payload = {
-        "model": DOGAI_MODEL,
-        "temperature": 0.1,  # Низкая температура, чтобы исключить выдумывание фактов
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-    }
-    if json_mode:
-        payload["response_format"] = {"type": "json_object"}
+    base_url = get_dogai_base_url()
+    primary_model = get_dogai_model()
 
+    models_to_try = [primary_model] + [m for m in FALLBACK_DOGAI_MODELS if m != primary_model]
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
 
-    async with httpx.AsyncClient(timeout=45.0) as client:
-        resp = await client.post(f"{DOGAI_BASE_URL}/chat/completions", headers=headers, json=payload)
-        if resp.status_code >= 400 and json_mode:
-            # На случай если выбранная модель не поддерживает response_format
-            payload.pop("response_format", None)
-            resp = await client.post(f"{DOGAI_BASE_URL}/chat/completions", headers=headers, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
-        return data["choices"][0]["message"]["content"]
+    last_exc: Exception | None = None
+    timeout = httpx.Timeout(20.0, connect=8.0)
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        for model_name in models_to_try[:3]:
+            payload = {
+                "model": model_name,
+                "temperature": 0.1,  # Низкая температура, чтобы исключить выдумывание фактов
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+            if json_mode:
+                payload["response_format"] = {"type": "json_object"}
+
+            try:
+                resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
+                if resp.status_code in (401, 402, 403):
+                    resp.raise_for_status()
+                if resp.status_code == 400 and json_mode:
+                    # На случай если выбранная модель не поддерживает response_format
+                    payload.pop("response_format", None)
+                    resp = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
+                if resp.status_code >= 500:
+                    last_exc = RuntimeError(f"{model_name} HTTP {resp.status_code}: {resp.text[:200]}")
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                return data["choices"][0]["message"]["content"]
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in (401, 402, 403):
+                    raise
+                last_exc = exc
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                print(f"[DogAI] Таймаут/сеть на модели {model_name}, пробуем резервный канал: {exc!r}")
+                last_exc = exc
+
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("Не удалось получить ответ от DogAI")
+
+
+async def parse_raw_vacancy_text(raw_text: str, lang: str = "ru") -> dict:
+    """Разбирает скопированный текст вакансии (с hh.ru, Habr Career, LinkedIn и т.д.) по полям формы."""
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        raise ValueError("Вставьте текст вакансии для разбора")
+
+    if not is_dogai_configured():
+        return _fallback_parse_raw_vacancy(cleaned)
+
+    lang_label = "русском" if lang == "ru" else "английском (English)"
+    system_prompt = (
+        "Ты HR-аналитик. Разложи сырой текст вакансии строго по полям формы.\n"
+        "ПРАВИЛА:\n"
+        "1. Используй ТОЛЬКО факты из текста. Ничего не выдумывай.\n"
+        "2. НЕ добавляй оценку личных или психологических качеств.\n"
+        f"3. Верни строго JSON на {lang_label} языке:\n"
+        "{\n"
+        '  "title": "Название должности",\n'
+        '  "company_description": "Компания / о проекте",\n'
+        '  "responsibilities": "Обязанности и задачи",\n'
+        '  "requirements": "Требования и стек",\n'
+        '  "candidate_profile": "Опыт, город, график, формат работы и жесткие фильтры"\n'
+        "}"
+    )
+
+    try:
+        content = await _call_dogai(system_prompt, cleaned[:12000], json_mode=True)
+        parsed = _extract_json(content)
+        fallback = _fallback_parse_raw_vacancy(cleaned)
+        return {
+            "title": str(parsed.get("title") or fallback["title"]).strip(),
+            "company_description": str(parsed.get("company_description") or fallback["company_description"]).strip(),
+            "responsibilities": str(parsed.get("responsibilities") or fallback["responsibilities"]).strip(),
+            "requirements": str(parsed.get("requirements") or fallback["requirements"]).strip(),
+            "candidate_profile": str(parsed.get("candidate_profile") or fallback["candidate_profile"]).strip(),
+        }
+    except Exception as exc:
+        print(f"[DogAI] Ошибка разбора текста вакансии, используем локальный парсер: {exc!r}")
+        return _fallback_parse_raw_vacancy(cleaned)
 
 
 async def analyze_vacancy(vacancy_data: dict, lang: str = "ru") -> dict:
@@ -93,7 +180,7 @@ async def analyze_vacancy(vacancy_data: dict, lang: str = "ru") -> dict:
             "filters": [str(x) for x in parsed.get("filters", [])][:12],
         }
     except Exception as exc:
-        print(f"[DogAI] Ошибка анализа вакансии, используем резервный разбор: {exc}")
+        print(f"[DogAI] Ошибка анализа вакансии, используем резервный разбор: {exc!r}")
         return _fallback_vacancy_analysis(vacancy_data)
 
 
@@ -165,7 +252,7 @@ async def evaluate_resume(
             "missing": [str(x) for x in parsed.get("missing", [])],
         }
     except Exception as exc:
-        print(f"[DogAI] Ошибка оценки резюме, используем резервный разбор: {exc}")
+        print(f"[DogAI] Ошибка оценки резюме, используем резервный разбор: {exc!r}")
         return _fallback_resume_evaluation(vacancy_data, resume_text, preset_name, preset_contacts, lang)
 
 
@@ -255,6 +342,64 @@ def _extract_contacts_regex(text: str) -> dict:
 def _split_items(text: str) -> list[str]:
     parts = re.split(r"[\n,;•●\-]+", text or "")
     return [p.strip() for p in parts if len(p.strip()) >= 2]
+
+
+def _fallback_parse_raw_vacancy(raw_text: str) -> dict:
+    lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    title = lines[0][:120] if lines else "Вакансия"
+
+    sections = {
+        "company_description": [],
+        "responsibilities": [],
+        "requirements": [],
+        "candidate_profile": [],
+    }
+    current = "company_description"
+
+    resp_re = re.compile(
+        r"^(обязанности|задачи|чем предстоит|что предстоит|что нужно делать|responsibilities|what you will do)\b",
+        re.IGNORECASE,
+    )
+    req_re = re.compile(
+        r"^(требования|мы ожидаем|ожидания|ключевые навыки|стек|навыки|requirements|qualifications|skills)\b",
+        re.IGNORECASE,
+    )
+    prof_re = re.compile(
+        r"^(условия|мы предлагаем|формат|график|опыт работы|требуемый опыт|conditions|benefits|location)\b",
+        re.IGNORECASE,
+    )
+
+    for ln in lines[1:]:
+        clean_hdr = ln.rstrip(":—- ").strip()
+        if len(clean_hdr) <= 55 and resp_re.search(clean_hdr):
+            current = "responsibilities"
+            continue
+        if len(clean_hdr) <= 55 and req_re.search(clean_hdr):
+            current = "requirements"
+            continue
+        if len(clean_hdr) <= 55 and prof_re.search(clean_hdr):
+            current = "candidate_profile"
+            continue
+        sections[current].append(ln)
+
+    body = "\n".join(lines[1:]) if len(lines) > 1 else raw_text
+    responsibilities = "\n".join(sections["responsibilities"]).strip()
+    requirements = "\n".join(sections["requirements"]).strip()
+    company_desc = "\n".join(sections["company_description"]).strip()
+    profile = "\n".join(sections["candidate_profile"]).strip()
+
+    if not responsibilities and not requirements:
+        responsibilities = body[:1500]
+        requirements = body[:600]
+        company_desc = ""
+
+    return {
+        "title": title,
+        "company_description": company_desc[:1000],
+        "responsibilities": responsibilities or body[:1200],
+        "requirements": requirements or responsibilities[:600],
+        "candidate_profile": profile[:800],
+    }
 
 
 def _fallback_vacancy_analysis(vacancy_data: dict) -> dict:
