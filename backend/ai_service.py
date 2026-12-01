@@ -1,0 +1,320 @@
+import json
+import os
+import re
+import httpx
+from dotenv import load_dotenv
+
+load_dotenv()
+
+DOGAI_BASE_URL = os.getenv("DOGAI_BASE_URL", "https://api.dogai.ru/v1").rstrip("/")
+DOGAI_MODEL = os.getenv("DOGAI_MODEL", "deepseek-chat")
+
+
+def get_dogai_key() -> str:
+    key = os.getenv("DOGAI_API_KEY", "").strip()
+    if not key or key == "your_dogai_api_key_here":
+        return ""
+    return key
+
+
+def is_dogai_configured() -> bool:
+    return bool(get_dogai_key())
+
+
+def _extract_json(text: str) -> dict:
+    """Достает JSON-объект из ответа модели даже если он обернут в ```json ... ```."""
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.IGNORECASE)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if match:
+            return json.loads(match.group(0))
+        raise
+
+
+async def _call_dogai(system_prompt: str, user_prompt: str, json_mode: bool = True) -> str:
+    api_key = get_dogai_key()
+    payload = {
+        "model": DOGAI_MODEL,
+        "temperature": 0.1,  # Низкая температура, чтобы исключить выдумывание фактов
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        resp = await client.post(f"{DOGAI_BASE_URL}/chat/completions", headers=headers, json=payload)
+        if resp.status_code >= 400 and json_mode:
+            # На случай если выбранная модель не поддерживает response_format
+            payload.pop("response_format", None)
+            resp = await client.post(f"{DOGAI_BASE_URL}/chat/completions", headers=headers, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+        return data["choices"][0]["message"]["content"]
+
+
+async def analyze_vacancy(vacancy_data: dict, lang: str = "ru") -> dict:
+    """Шаг 2 логики: выделяет ключевые тезисы и жесткие фильтры отбора по вакансии."""
+    lang_label = "русском" if lang == "ru" else "английском (English)"
+    raw_text = (
+        f"Вакансия: {vacancy_data.get('title', '')}\n"
+        f"О компании: {vacancy_data.get('company_description', '')}\n"
+        f"Обязанности: {vacancy_data.get('responsibilities', '')}\n"
+        f"Требования: {vacancy_data.get('requirements', '')}\n"
+        f"Портрет кандидата и фильтры: {vacancy_data.get('candidate_profile', '')}"
+    )
+
+    if not is_dogai_configured():
+        return _fallback_vacancy_analysis(vacancy_data)
+
+    system_prompt = (
+        "Ты строгий HR-аналитик. Твоя задача — структурировать вводные по вакансии.\n"
+        "ПРАВИЛА:\n"
+        "1. Бери ТОЛЬКО факты из переданного описания. Ничего не додумывай.\n"
+        "2. НЕ добавляй оценку личных или психологических качеств кандидата.\n"
+        f"3. Отвечай строго в JSON на {lang_label} языке в формате:\n"
+        '{"theses": ["тезис 1", "тезис 2"], "filters": ["фильтр/навык 1", "фильтр/навык 2"]}'
+    )
+
+    try:
+        content = await _call_dogai(system_prompt, raw_text, json_mode=True)
+        parsed = _extract_json(content)
+        return {
+            "theses": [str(x) for x in parsed.get("theses", [])][:8],
+            "filters": [str(x) for x in parsed.get("filters", [])][:12],
+        }
+    except Exception as exc:
+        print(f"[DogAI] Ошибка анализа вакансии, используем резервный разбор: {exc}")
+        return _fallback_vacancy_analysis(vacancy_data)
+
+
+async def evaluate_resume(
+    vacancy_data: dict,
+    resume_text: str,
+    lang: str = "ru",
+    preset_name: str = "",
+    preset_contacts: dict | None = None,
+) -> dict:
+    """Шаг 4 логики: сверяет резюме с вакансией и выдает релевантность строго по фактам."""
+    lang_label = "русском" if lang == "ru" else "английском (English)"
+
+    if not is_dogai_configured():
+        return _fallback_resume_evaluation(vacancy_data, resume_text, preset_name, preset_contacts, lang)
+
+    system_prompt = (
+        "Ты ИИ-ассистент рекрутера для объективного скрининга резюме.\n"
+        "ЖЕСТКИЕ ПРАВИЛА:\n"
+        "1. Используй ТОЛЬКО факты из текста вакансии и текста резюме. Запрещено выдумывать опыт, компании или навыки.\n"
+        "2. ЗАПРЕЩЕНО оценивать личные, человеческие или психологические качества кандидата — оценивай исключительно опыт, навыки и фильтры вакансии.\n"
+        "3. verdict должен быть одним из: 'fit' (score >= 70), 'maybe' (score 45..69), 'reject' (score < 45).\n"
+        f"4. Поля summary, matched и missing пиши на {lang_label} языке.\n"
+        "5. Верни строго JSON:\n"
+        "{\n"
+        '  "full_name": "Имя Фамилия из резюме (или Не указано)",\n'
+        '  "contacts": {"email": "", "phone": "", "telegram": "", "whatsapp": ""},\n'
+        '  "score": 0,\n'
+        '  "verdict": "fit | maybe | reject",\n'
+        '  "summary": "Короткая фактическая сводка релевантности (2-4 предложения)",\n'
+        '  "matched": ["совпавший навык/требование"],\n'
+        '  "missing": ["чего нет в резюме из требований"]\n'
+        "}"
+    )
+
+    user_prompt = (
+        f"=== ВАКАНСИЯ ===\n"
+        f"Название: {vacancy_data.get('title')}\n"
+        f"Обязанности: {vacancy_data.get('responsibilities')}\n"
+        f"Требования: {vacancy_data.get('requirements')}\n"
+        f"Портрет и фильтры: {vacancy_data.get('candidate_profile')}\n"
+        f"Зафиксированные фильтры: {', '.join(vacancy_data.get('ai_filters') or [])}\n\n"
+        f"=== РЕЗЮМЕ КАНДИДАТА ===\n{resume_text[:12000]}"
+    )
+
+    try:
+        content = await _call_dogai(system_prompt, user_prompt, json_mode=True)
+        parsed = _extract_json(content)
+        score = max(0, min(100, int(parsed.get("score", 0))))
+        verdict = parsed.get("verdict", "")
+        if verdict not in ("fit", "maybe", "reject"):
+            verdict = "fit" if score >= 70 else ("maybe" if score >= 45 else "reject")
+
+        merged_contacts = _extract_contacts_regex(resume_text)
+        for k, v in (parsed.get("contacts") or {}).items():
+            if v:
+                merged_contacts[k] = str(v)
+        for k, v in (preset_contacts or {}).items():
+            if v:
+                merged_contacts[k] = str(v)
+
+        return {
+            "full_name": preset_name or parsed.get("full_name") or "Кандидат",
+            "contacts": merged_contacts,
+            "score": score,
+            "verdict": verdict,
+            "summary": str(parsed.get("summary", "")),
+            "matched": [str(x) for x in parsed.get("matched", [])],
+            "missing": [str(x) for x in parsed.get("missing", [])],
+        }
+    except Exception as exc:
+        print(f"[DogAI] Ошибка оценки резюме, используем резервный разбор: {exc}")
+        return _fallback_resume_evaluation(vacancy_data, resume_text, preset_name, preset_contacts, lang)
+
+
+async def generate_cover_letter(
+    vacancy_data: dict,
+    candidate_data: dict,
+    recruiter_comment: str,
+    template: str,
+    lang: str = "ru",
+) -> str:
+    """Шаг 5 логики: формирует сопроводительное/рекомендательное письмо для ЛПР/заказчика."""
+    lang_label = "русском" if lang == "ru" else "английском (English)"
+
+    if not is_dogai_configured():
+        return render_template(
+            template,
+            name=candidate_data.get("full_name", ""),
+            vacancy=vacancy_data.get("title", ""),
+            summary=candidate_data.get("ai_summary", ""),
+            matched=", ".join(candidate_data.get("matched_skills") or []),
+            comment=recruiter_comment or ("Без дополнительных комментариев" if lang == "ru" else "No extra comments"),
+        )
+
+    system_prompt = (
+        "Ты помощник HR-менеджера. Составь короткое, понятное и профессиональное сопроводительное "
+        "(рекомендательное) письмо по кандидату для нанимающего менеджера (ЛПР) или заказчика.\n"
+        "ПРАВИЛА:\n"
+        "1. Бери информацию СТРОГО из данных вакансии, резюме и комментария рекрутера. Ничего не придумывай.\n"
+        "2. НЕ оценивай личные и психологические качества кандидата.\n"
+        "3. Опирайся на структуру шаблона пользователя.\n"
+        f"4. Напиши готовый текст письма на {lang_label} языке без лишних вступлений."
+    )
+
+    user_prompt = (
+        f"Шаблон письма:\n{template}\n\n"
+        f"Вакансия: {vacancy_data.get('title')}\n"
+        f"Требования вакансии: {vacancy_data.get('requirements')}\n\n"
+        f"Кандидат: {candidate_data.get('full_name')} (релевантность {candidate_data.get('relevance_score')}%)\n"
+        f"Сводка по резюме: {candidate_data.get('ai_summary')}\n"
+        f"Совпавшие навыки: {', '.join(candidate_data.get('matched_skills') or [])}\n"
+        f"Пробелы: {', '.join(candidate_data.get('missing_skills') or [])}\n"
+        f"Фрагмент резюме:\n{candidate_data.get('resume_text', '')[:5000]}\n\n"
+        f"Комментарий рекрутера:\n{recruiter_comment or 'Нет'}"
+    )
+
+    try:
+        return (await _call_dogai(system_prompt, user_prompt, json_mode=False)).strip()
+    except Exception as exc:
+        print(f"[DogAI] Ошибка генерации письма: {exc}")
+        return render_template(
+            template,
+            name=candidate_data.get("full_name", ""),
+            vacancy=vacancy_data.get("title", ""),
+            summary=candidate_data.get("ai_summary", ""),
+            matched=", ".join(candidate_data.get("matched_skills") or []),
+            comment=recruiter_comment or "—",
+        )
+
+
+def render_template(template: str, **kwargs) -> str:
+    """Безопасная подстановка плейсхолдеров {name}, {vacancy}, {summary}, {matched}, {comment}."""
+    result = template or ""
+    for key, value in kwargs.items():
+        result = result.replace(f"{{{key}}}", str(value or ""))
+    return result.strip()
+
+
+# --- Вспомогательные функции (извлечение контактов и локальный fallback без ключа DogAI) ---
+
+
+def _extract_contacts_regex(text: str) -> dict:
+    email_match = re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", text)
+    phone_match = re.search(r"(?:\+7|8|7)[\s\-()]*\d{3}[\s\-()]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}", text)
+    tg_match = re.search(r"(?:t\.me/|@)([A-Za-z0-9_]{4,32})", text)
+    phone = phone_match.group(0).strip() if phone_match else ""
+    digits = re.sub(r"\D", "", phone)
+    if len(digits) == 11 and digits.startswith("8"):
+        digits = "7" + digits[1:]
+    return {
+        "email": email_match.group(0) if email_match else "",
+        "phone": phone,
+        "telegram": tg_match.group(1) if tg_match else "",
+        "whatsapp": digits if len(digits) >= 10 else "",
+    }
+
+
+def _split_items(text: str) -> list[str]:
+    parts = re.split(r"[\n,;•●\-]+", text or "")
+    return [p.strip() for p in parts if len(p.strip()) >= 2]
+
+
+def _fallback_vacancy_analysis(vacancy_data: dict) -> dict:
+    theses = []
+    if vacancy_data.get("title"):
+        theses.append(f"Позиция: {vacancy_data['title']}")
+    for line in _split_items(vacancy_data.get("responsibilities", ""))[:4]:
+        theses.append(line)
+    filters = _split_items(
+        f"{vacancy_data.get('requirements', '')}\n{vacancy_data.get('candidate_profile', '')}"
+    )[:10]
+    return {"theses": theses or ["Ключевые задачи указаны в описании"], "filters": filters}
+
+
+def _fallback_resume_evaluation(
+    vacancy_data: dict,
+    resume_text: str,
+    preset_name: str = "",
+    preset_contacts: dict | None = None,
+    lang: str = "ru",
+) -> dict:
+    filters = vacancy_data.get("ai_filters") or _fallback_vacancy_analysis(vacancy_data)["filters"]
+    resume_lower = resume_text.lower()
+
+    matched, missing = [], []
+    for item in filters:
+        tokens = [w for w in re.findall(r"[A-Za-zА-Яа-яЁё0-9+#.]{2,}", item.lower()) if len(w) > 2]
+        if tokens and any(tok in resume_lower for tok in tokens):
+            matched.append(item)
+        else:
+            missing.append(item)
+
+    score = int(round((len(matched) / max(len(filters), 1)) * 100)) if filters else 60
+    verdict = "fit" if score >= 70 else ("maybe" if score >= 45 else "reject")
+
+    first_line = next((ln.strip() for ln in resume_text.splitlines() if ln.strip()), "")
+    guessed_name = preset_name or (first_line[:60] if len(first_line.split()) <= 4 else "Кандидат")
+
+    contacts = _extract_contacts_regex(resume_text)
+    for k, v in (preset_contacts or {}).items():
+        if v:
+            contacts[k] = str(v)
+
+    if lang == "en":
+        summary = (
+            f"Matched {len(matched)} of {len(filters)} vacancy filters ({score}%). "
+            "Demo keyword mode active (set DOGAI_API_KEY in backend/.env for full DogAI LLM analysis)."
+        )
+    else:
+        summary = (
+            f"Совпало критериев вакансии: {len(matched)} из {len(filters)} ({score}%). "
+            "Работает демо-режим (укажите DOGAI_API_KEY в backend/.env для полноценного анализа через DogAI)."
+        )
+
+    return {
+        "full_name": guessed_name,
+        "contacts": contacts,
+        "score": score,
+        "verdict": verdict,
+        "summary": summary,
+        "matched": matched,
+        "missing": missing,
+    }

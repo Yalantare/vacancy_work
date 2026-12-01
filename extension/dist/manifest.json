@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "HR AI — Ассистент рекрутера",
+  "version": "1.0.0",
+  "description": "Быстрый ИИ-анализ резюме на hh.ru, шаблоны ответов и генерация писем для ЛПР.",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "host_permissions": [
+    "http://localhost:8000/*",
+    "https://*.hh.ru/*",
+    "https://*.hh.kz/*"
+  ],
+  "action": {
+    "default_title": "HR AI",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*.hh.ru/*", "*://*.hh.kz/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
