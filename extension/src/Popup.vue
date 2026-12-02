@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 
 const dict = {
   ru: {
@@ -7,15 +7,15 @@ const dict = {
     vacancy: 'Вакансия для проверки',
     noVacancies: 'Нет вакансий (импортируйте с вкладки ниже)',
     importVacBtn: '+ Импортировать вакансию с открытой вкладки',
-    vacancyImported: 'Вакансия добавлена:',
     scanBtn: 'Оценить открытое резюме',
     scanListBtn: 'Оценить отклики со страницы',
-    scanning: 'Анализируем...',
-    batchDone: 'Обработано кандидатов со страницы:',
     listEmpty: 'На странице не найдено карточек списка резюме/откликов',
     fit: 'Подходит',
     maybe: 'Под вопросом',
     reject: 'Не подходит',
+    status_new: 'Новый',
+    status_invited: 'Приглашен',
+    status_rejected: 'Отказ',
     matched: 'Совпало',
     missing: 'Не хватает',
     outreach: 'Шаблон ответа кандидату',
@@ -26,22 +26,38 @@ const dict = {
     copied: 'Скопировано!',
     lprPlaceholder: 'Комментарий для ЛПР...',
     genLetter: 'Письмо для ЛПР',
-    openWebApp: 'Открыть панель HR AI ↗'
+    saveLetter: 'Сохранить',
+    openWebApp: 'Открыть панель HR AI ↗',
+    busyInit: 'Загружаем список вакансий...',
+    busyImportVac: 'ИИ анализирует вакансию с вкладки...',
+    busyScanOne: 'ИИ проверяет резюме по фильтрам...',
+    busyScanList: 'ИИ пакетно оценивает список со страницы...',
+    busyStatus: 'Сохраняем статус кандидата...',
+    busyLetter: 'ИИ формирует письмо для ЛПР...',
+    busySaveLetter: 'Сохраняем письмо...',
+    doneVacImported: 'Вакансия добавлена:',
+    doneScanOne: 'Резюме оценено:',
+    doneBatch: 'Обработано кандидатов со страницы:',
+    doneStatus: 'Статус обновлён:',
+    donePasted: 'Текст вставлен в поле ответа на странице',
+    doneCopiedFallback: 'Поле ответа не найдено — текст скопирован в буфер',
+    doneLetter: 'Письмо для ЛПР сформировано',
+    doneLetterSaved: 'Письмо сохранено'
   },
   en: {
     subtitle: 'One-click hh.ru vacancy import & screening',
     vacancy: 'Target Vacancy',
     noVacancies: 'No vacancies yet (import from tab below)',
     importVacBtn: '+ Import Vacancy from Open Tab',
-    vacancyImported: 'Vacancy imported:',
     scanBtn: 'Evaluate Open Resume',
     scanListBtn: 'Batch Screen Page Responses',
-    scanning: 'Analyzing...',
-    batchDone: 'Candidates screened from page:',
     listEmpty: 'No resume/response list cards found on this page',
     fit: 'Relevant',
     maybe: 'Partial Fit',
     reject: 'Not Relevant',
+    status_new: 'New',
+    status_invited: 'Invited',
+    status_rejected: 'Rejected',
     matched: 'Matched',
     missing: 'Missing',
     outreach: 'Candidate Reply Template',
@@ -52,7 +68,23 @@ const dict = {
     copied: 'Copied!',
     lprPlaceholder: 'Notes for Hiring Manager...',
     genLetter: 'Hiring Manager Letter',
-    openWebApp: 'Open HR AI Dashboard ↗'
+    saveLetter: 'Save',
+    openWebApp: 'Open HR AI Dashboard ↗',
+    busyInit: 'Loading vacancies...',
+    busyImportVac: 'AI is analyzing vacancy from tab...',
+    busyScanOne: 'AI is screening open resume...',
+    busyScanList: 'AI is batch-screening page list...',
+    busyStatus: 'Updating candidate status...',
+    busyLetter: 'AI is generating Hiring Manager letter...',
+    busySaveLetter: 'Saving letter...',
+    doneVacImported: 'Vacancy imported:',
+    doneScanOne: 'Resume screened:',
+    doneBatch: 'Candidates screened from page:',
+    doneStatus: 'Status updated:',
+    donePasted: 'Inserted into reply box on page',
+    doneCopiedFallback: 'No reply box on page — copied to clipboard',
+    doneLetter: 'Hiring Manager letter generated',
+    doneLetterSaved: 'Letter saved'
   }
 }
 
@@ -62,17 +94,44 @@ const apiUrl = ref(localStorage.getItem('hrai_api_url') || 'http://127.0.0.1:800
 
 const vacancies = ref([])
 const selectedVacancyId = ref('')
-const loading = ref(false)
+const busyKey = ref('')
+const busyLabel = ref('')
+const loading = computed(() => Boolean(busyKey.value))
 const error = ref('')
-const importedVacTitle = ref('')
-const batchSummary = ref(null)
+const okMsg = ref('')
 const candidate = ref(null)
 const comment = ref('')
 const copiedKey = ref('')
+let okTimer = null
 
 function setLang(l) {
   lang.value = l
   localStorage.setItem('hrai_ext_lang', l)
+}
+
+function notifyOk(msg) {
+  okMsg.value = msg
+  if (okTimer) clearTimeout(okTimer)
+  okTimer = setTimeout(() => {
+    if (okMsg.value === msg) okMsg.value = ''
+  }, 4000)
+}
+
+async function runAction(key, label, fn) {
+  if (busyKey.value) return
+  busyKey.value = key
+  busyLabel.value = label
+  error.value = ''
+  try {
+    return await fn()
+  } catch (e) {
+    okMsg.value = ''
+    error.value = e.message || String(e)
+    throw e
+  } finally {
+    busyKey.value = ''
+    busyLabel.value = ''
+  }
 }
 
 async function apiFetch(path, options = {}) {
@@ -86,14 +145,18 @@ async function apiFetch(path, options = {}) {
 }
 
 onMounted(async () => {
-  try {
+  await runAction('init', t.value.busyInit, async () => {
     vacancies.value = await apiFetch('/vacancies')
     if (vacancies.value.length) {
       selectedVacancyId.value = vacancies.value[0].id
     }
-  } catch (e) {
+  }).catch((e) => {
     error.value = `API недоступен (${apiUrl.value}): ${e.message}`
-  }
+  })
+})
+
+onUnmounted(() => {
+  if (okTimer) clearTimeout(okTimer)
 })
 
 async function extractVacancyFromActiveTab() {
@@ -135,10 +198,7 @@ async function extractVacancyFromActiveTab() {
 }
 
 async function handleImportVacancyFromTab() {
-  loading.value = true
-  error.value = ''
-  importedVacTitle.value = ''
-  try {
+  await runAction('import_vac', t.value.busyImportVac, async () => {
     const extracted = await extractVacancyFromActiveTab()
     if (!extracted?.title) {
       throw new Error('Откройте страницу вакансии (например hh.ru/vacancy/...) и повторите')
@@ -149,12 +209,8 @@ async function handleImportVacancyFromTab() {
     })
     vacancies.value = await apiFetch('/vacancies')
     selectedVacancyId.value = created.id
-    importedVacTitle.value = created.title
-  } catch (e) {
-    error.value = e.message
-  } finally {
-    loading.value = false
-  }
+    notifyOk(`${t.value.doneVacImported} ${created.title}`)
+  }).catch(() => {})
 }
 
 async function extractFromActiveTab() {
@@ -216,12 +272,9 @@ async function extractListFromActiveTab() {
 
 async function handleScanAndAnalyze() {
   if (!selectedVacancyId.value) return
-  loading.value = true
-  error.value = ''
-  batchSummary.value = null
-  try {
+  await runAction('scan_one', t.value.busyScanOne, async () => {
     const extracted = await extractFromActiveTab()
-    candidate.value = await apiFetch(`/vacancies/${selectedVacancyId.value}/candidates`, {
+    const created = await apiFetch(`/vacancies/${selectedVacancyId.value}/candidates`, {
       method: 'POST',
       body: JSON.stringify({
         full_name: extracted.full_name || '',
@@ -231,20 +284,15 @@ async function handleScanAndAnalyze() {
         lang: lang.value
       })
     })
-  } catch (e) {
-    error.value = e.message
-  } finally {
-    loading.value = false
-  }
+    candidate.value = created
+    comment.value = created.recruiter_comment || ''
+    notifyOk(`${t.value.doneScanOne} ${created.full_name} (${created.relevance_score}%)`)
+  }).catch(() => {})
 }
 
 async function handleScanList() {
   if (!selectedVacancyId.value) return
-  loading.value = true
-  error.value = ''
-  candidate.value = null
-  batchSummary.value = null
-  try {
+  await runAction('scan_list', t.value.busyScanList, async () => {
     const items = await extractListFromActiveTab()
     if (!items.length) {
       throw new Error(t.value.listEmpty)
@@ -253,21 +301,17 @@ async function handleScanList() {
       method: 'POST',
       body: JSON.stringify({ items, lang: lang.value })
     })
-    batchSummary.value = res
     if (res.candidates?.length) {
       candidate.value = res.candidates.sort((a, b) => b.relevance_score - a.relevance_score)[0]
+      comment.value = candidate.value.recruiter_comment || ''
     }
-  } catch (e) {
-    error.value = e.message
-  } finally {
-    loading.value = false
-  }
+    notifyOk(`${t.value.doneBatch} ${res.added_count}`)
+  }).catch(() => {})
 }
 
 async function setStatus(status) {
   if (!candidate.value) return
-  loading.value = true
-  try {
+  await runAction('status_' + status, t.value.busyStatus, async () => {
     candidate.value = await apiFetch(`/candidates/${candidate.value.id}`, {
       method: 'PUT',
       body: JSON.stringify({
@@ -276,32 +320,58 @@ async function setStatus(status) {
         send_to_hh: true
       })
     })
-  } catch (e) {
-    error.value = e.message
-  } finally {
-    loading.value = false
-  }
+    notifyOk(`${t.value.doneStatus} ${t.value['status_' + status] || status}`)
+  }).catch(() => {})
 }
 
 async function pasteIntoHh() {
   if (!candidate.value) return
+  const msgText = candidate.value.outreach_message || ''
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
   if (!tab?.id) return
+
+  let inserted = false
   try {
-    await chrome.tabs.sendMessage(tab.id, {
+    const res = await chrome.tabs.sendMessage(tab.id, {
       type: 'FILL_HH_MESSAGE',
-      message: candidate.value.outreach_message
+      message: msgText
     })
-  } catch (_) {
-    await navigator.clipboard.writeText(candidate.value.outreach_message || '')
+    inserted = Boolean(res?.ok)
+  } catch (_) {}
+
+  if (!inserted) {
+    try {
+      const [{ result }] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        args: [msgText],
+        func: (text) => {
+          const input =
+            document.querySelector('textarea[data-qa="negotiations-new-message-text"]') ||
+            document.querySelector('textarea[name="message"]') ||
+            document.querySelector('textarea')
+          if (!input) return false
+          input.focus()
+          input.value = text
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+          input.dispatchEvent(new Event('change', { bubbles: true }))
+          return true
+        }
+      })
+      inserted = Boolean(result)
+    } catch (_) {}
+  }
+
+  if (inserted) {
+    notifyOk(t.value.donePasted)
+  } else {
+    await navigator.clipboard.writeText(msgText)
+    notifyOk(t.value.doneCopiedFallback)
   }
 }
 
 async function handleGenerateLetter() {
   if (!candidate.value) return
-  loading.value = true
-  error.value = ''
-  try {
+  await runAction('gen_letter', t.value.busyLetter, async () => {
     candidate.value = await apiFetch(`/candidates/${candidate.value.id}/cover-letter`, {
       method: 'POST',
       body: JSON.stringify({
@@ -309,15 +379,26 @@ async function handleGenerateLetter() {
         lang: lang.value
       })
     })
-  } catch (e) {
-    error.value = e.message
-  } finally {
-    loading.value = false
-  }
+    notifyOk(t.value.doneLetter)
+  }).catch(() => {})
+}
+
+async function handleSaveLetter() {
+  if (!candidate.value) return
+  await runAction('save_letter', t.value.busySaveLetter, async () => {
+    candidate.value = await apiFetch(`/candidates/${candidate.value.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        recruiter_comment: comment.value,
+        cover_letter: candidate.value.cover_letter
+      })
+    })
+    notifyOk(t.value.doneLetterSaved)
+  }).catch(() => {})
 }
 
 function telegramUrl(c) {
-  const tg = (c?.contacts?.telegram || '').replace(/^@/, '')
+  const tg = (c?.contacts?.telegram || '').replace(/^@/, '').trim()
   return tg ? `https://t.me/${tg}?text=${encodeURIComponent(c.outreach_message || '')}` : ''
 }
 
@@ -327,7 +408,7 @@ function whatsappUrl(c) {
 }
 
 function emailUrl(c) {
-  const email = c?.contacts?.email
+  const email = (c?.contacts?.email || '').trim()
   return email ? `mailto:${email}?body=${encodeURIComponent(c.outreach_message || '')}` : ''
 }
 
@@ -353,11 +434,20 @@ function copy(text, key) {
       </div>
     </div>
 
+    <div v-if="loading" class="loading-box">
+      <span class="spin"></span>
+      <span>{{ busyLabel }}</span>
+    </div>
+
     <div v-if="error" class="err">{{ error }}</div>
+
+    <div v-if="okMsg && !loading" class="batch-ok" style="margin-bottom: 8px">
+      ✓ {{ okMsg }}
+    </div>
 
     <div class="field">
       <label>{{ t.vacancy }}</label>
-      <select v-model="selectedVacancyId">
+      <select v-model="selectedVacancyId" :disabled="loading">
         <option v-if="!vacancies.length" value="">{{ t.noVacancies }}</option>
         <option v-for="v in vacancies" :key="v.id" :value="v.id">{{ v.title }}</option>
       </select>
@@ -367,12 +457,9 @@ function copy(text, key) {
         :disabled="loading"
         @click="handleImportVacancyFromTab"
       >
+        <span v-if="busyKey === 'import_vac'" class="spin"></span>
         {{ t.importVacBtn }}
       </button>
-    </div>
-
-    <div v-if="importedVacTitle" class="batch-ok" style="margin-bottom: 6px">
-      {{ t.vacancyImported }} <strong>{{ importedVacTitle }}</strong>
     </div>
 
     <div class="actions">
@@ -382,7 +469,8 @@ function copy(text, key) {
         :disabled="loading || !selectedVacancyId"
         @click="handleScanAndAnalyze"
       >
-        {{ loading ? t.scanning : t.scanBtn }}
+        <span v-if="busyKey === 'scan_one'" class="spin"></span>
+        {{ t.scanBtn }}
       </button>
       <button
         class="btn"
@@ -390,26 +478,26 @@ function copy(text, key) {
         :disabled="loading || !selectedVacancyId"
         @click="handleScanList"
       >
+        <span v-if="busyKey === 'scan_list'" class="spin"></span>
         {{ t.scanListBtn }}
       </button>
-    </div>
-
-    <div v-if="batchSummary" class="batch-ok">
-      {{ t.batchDone }} <strong>{{ batchSummary.added_count }}</strong>
     </div>
 
     <div v-if="candidate" class="result">
       <div class="cand-top">
         <strong>{{ candidate.full_name }}</strong>
-        <span class="badge" :class="candidate.verdict">
-          {{ t[candidate.verdict] }} · {{ candidate.relevance_score }}%
-        </span>
+        <div style="display: flex; gap: 4px; align-items: center">
+          <span class="tag">{{ t['status_' + candidate.status] || candidate.status }}</span>
+          <span class="badge" :class="candidate.verdict">
+            {{ t[candidate.verdict] }} · {{ candidate.relevance_score }}%
+          </span>
+        </div>
       </div>
 
       <div class="tags" style="margin-top: 4px">
         <span v-if="candidate.contacts?.phone" class="tag">📞 {{ candidate.contacts.phone }}</span>
         <span v-if="candidate.contacts?.email" class="tag">✉️ {{ candidate.contacts.email }}</span>
-        <span v-if="candidate.contacts?.telegram" class="tag">TG: @{{ candidate.contacts.telegram }}</span>
+        <span v-if="candidate.contacts?.telegram" class="tag">TG: @{{ candidate.contacts.telegram.replace(/^@/, '') }}</span>
       </div>
 
       <p class="summary">{{ candidate.ai_summary }}</p>
@@ -425,9 +513,15 @@ function copy(text, key) {
         <label>{{ t.outreach }}</label>
         <textarea v-model="candidate.outreach_message" rows="3"></textarea>
         <div class="actions wrap">
-          <button class="btn ok-btn" @click="setStatus('invited')">{{ t.invite }}</button>
-          <button class="btn danger-btn" @click="setStatus('rejected')">{{ t.rejectBtn }}</button>
-          <button class="btn" @click="pasteIntoHh">{{ t.pasteHh }}</button>
+          <button class="btn ok-btn" :disabled="loading" @click="setStatus('invited')">
+            <span v-if="busyKey === 'status_invited'" class="spin"></span>
+            {{ t.invite }}
+          </button>
+          <button class="btn danger-btn" :disabled="loading" @click="setStatus('rejected')">
+            <span v-if="busyKey === 'status_rejected'" class="spin"></span>
+            {{ t.rejectBtn }}
+          </button>
+          <button class="btn" :disabled="loading" @click="pasteIntoHh">{{ t.pasteHh }}</button>
           <button class="btn" @click="copy(candidate.outreach_message, 'out')">
             {{ copiedKey === 'out' ? t.copied : t.copy }}
           </button>
@@ -441,20 +535,27 @@ function copy(text, key) {
         <div class="actions">
           <input v-model="comment" type="text" :placeholder="t.lprPlaceholder" style="flex: 1" />
           <button class="btn primary" :disabled="loading" @click="handleGenerateLetter">
+            <span v-if="busyKey === 'gen_letter'" class="spin"></span>
             {{ t.genLetter }}
           </button>
         </div>
         <div v-if="candidate.cover_letter" style="margin-top: 6px">
           <textarea v-model="candidate.cover_letter" rows="4"></textarea>
-          <button class="btn" style="margin-top: 4px" @click="copy(candidate.cover_letter, 'let')">
-            {{ copiedKey === 'let' ? t.copied : t.copy }}
-          </button>
+          <div class="actions" style="margin-top: 4px">
+            <button class="btn" :disabled="loading" @click="handleSaveLetter">
+              <span v-if="busyKey === 'save_letter'" class="spin"></span>
+              {{ t.saveLetter }}
+            </button>
+            <button class="btn" @click="copy(candidate.cover_letter, 'let')">
+              {{ copiedKey === 'let' ? t.copied : t.copy }}
+            </button>
+          </div>
         </div>
       </div>
     </div>
 
     <div class="foot">
-      <a href="http://127.0.0.1:5174" target="_blank">{{ t.openWebApp }}</a>
+      <a href="http://127.0.0.1:5173" target="_blank">{{ t.openWebApp }}</a>
     </div>
   </div>
 </template>
@@ -521,6 +622,10 @@ textarea {
   font-family: inherit;
 }
 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   padding: 6px 9px;
   border-radius: 6px;
   border: 1px solid #cbd5e1;
@@ -547,14 +652,43 @@ textarea {
 }
 .btn:disabled {
   opacity: 0.6;
+  cursor: not-allowed;
+}
+.loading-box {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.spin {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: ext-spin 0.65s linear infinite;
+  flex-shrink: 0;
+}
+@keyframes ext-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 .batch-ok {
-  margin-top: 8px;
   background: #dcfce7;
   color: #15803d;
   padding: 6px 8px;
   border-radius: 6px;
-  font-size: 12px;
+  font-size: 11px;
+  font-weight: 600;
 }
 .result {
   margin-top: 10px;

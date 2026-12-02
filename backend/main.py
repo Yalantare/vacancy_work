@@ -321,8 +321,8 @@ async def _sync_vacancy_from_hh(db: Session, vacancy: Vacancy, lang: str = "ru")
 def health_check(db: Session = Depends(get_db)):
     return {
         "status": "ok",
-        "dogai_configured": ai_service.is_dogai_configured(),
-        "dogai_model": ai_service.get_dogai_model(),
+        "ai_configured": ai_service.is_ai_configured(),
+        "ai_model": ai_service.get_ai_model(),
         **hh_service.get_hh_status_info(db),
         "default_templates": {
             "ru": get_default_templates("ru"),

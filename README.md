@@ -5,14 +5,14 @@
 ## Стек
 - **Backend API:** Python 3.12 + FastAPI + SQLAlchemy
 - **База данных:** PostgreSQL
-- **ИИ:** DogAI (`https://api.dogai.ru/v1`, модели `deepseek-chat` / `gpt-4o`)
+- **ИИ:** OpenAI-совместимый LLM API (анализ вакансий, скрининг резюме, письма для ЛПР)
 - **Веб-приложение:** Vue 3 + Vite (RU / EN)
 - **Расширение для браузера:** Vue 3 + Vite, Manifest V3 (работает прямо на `hh.ru`)
 
 ## Структура проекта
 ```text
 Practice/
-├── backend/       # FastAPI, модели PostgreSQL, клиент DogAI, интеграция с hh.ru
+├── backend/       # FastAPI, модели PostgreSQL, ИИ-сервис, интеграция с hh.ru
 ├── frontend/      # Веб-приложение на Vue.js (вакансии, шаблоны, кандидаты, письма ЛПР)
 ├── extension/     # Браузерное расширение на Vue.js (парсинг hh.ru и оценка в 1 клик)
 └── docker-compose.yml
@@ -27,8 +27,8 @@ Practice/
 docker compose up -d
 ```
 
-### 2. Backend (FastAPI + DogAI)
-Откройте `backend/.env` и вставьте ключ **DogAI** в `DOGAI_API_KEY` (без ключа включится демо-режим для проверки интерфейса).
+### 2. Backend (FastAPI + ИИ)
+Откройте `backend/.env` и вставьте ключ API в `AI_API_KEY` (без ключа включится демо-режим для проверки интерфейса).
 ```powershell
 cd backend
 python -m venv .venv

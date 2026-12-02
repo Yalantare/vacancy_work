@@ -7,7 +7,7 @@ import httpx
 from dotenv import load_dotenv
 
 ENV_PATH = Path(__file__).resolve().parent / ".env"
-FALLBACK_DOGAI_MODELS = ("deepseek-v4.1-flash", "deepseek-v4-flash", "gpt-5.5", "gemini-3.8-flash")
+FALLBACK_AI_MODELS = ("deepseek-v4.1-flash", "deepseek-v4-flash", "gpt-5.5", "gemini-3.8-flash")
 
 
 def _reload_env() -> None:
@@ -15,9 +15,9 @@ def _reload_env() -> None:
         load_dotenv(ENV_PATH, override=True)
 
 
-def get_dogai_base_url() -> str:
+def get_ai_base_url() -> str:
     _reload_env()
-    raw = os.getenv("DOGAI_BASE_URL", "https://api.dogai.ru/v1").strip().rstrip("/")
+    raw = os.getenv("AI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
     if raw.endswith("/chat/completions"):
         raw = raw[: -len("/chat/completions")].rstrip("/")
     if not raw.endswith("/v1"):
@@ -25,21 +25,21 @@ def get_dogai_base_url() -> str:
     return raw
 
 
-def get_dogai_model() -> str:
+def get_ai_model() -> str:
     _reload_env()
-    return os.getenv("DOGAI_MODEL", "deepseek-v4.1-flash").strip() or "deepseek-v4.1-flash"
+    return os.getenv("AI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
 
 
-def get_dogai_key() -> str:
+def get_ai_key() -> str:
     _reload_env()
-    key = os.getenv("DOGAI_API_KEY", "").strip()
-    if not key or key == "your_dogai_api_key_here":
+    key = os.getenv("AI_API_KEY", "").strip()
+    if not key or key == "your_ai_api_key_here":
         return ""
     return key
 
 
-def is_dogai_configured() -> bool:
-    return bool(get_dogai_key())
+def is_ai_configured() -> bool:
+    return bool(get_ai_key())
 
 
 def _extract_json(text: str) -> dict:
@@ -54,12 +54,12 @@ def _extract_json(text: str) -> dict:
         raise
 
 
-async def _call_dogai(system_prompt: str, user_prompt: str, json_mode: bool = True) -> str:
-    api_key = get_dogai_key()
-    base_url = get_dogai_base_url()
-    primary_model = get_dogai_model()
+async def _call_llm(system_prompt: str, user_prompt: str, json_mode: bool = True) -> str:
+    api_key = get_ai_key()
+    base_url = get_ai_base_url()
+    primary_model = get_ai_model()
 
-    models_to_try = [primary_model] + [m for m in FALLBACK_DOGAI_MODELS if m != primary_model]
+    models_to_try = [primary_model] + [m for m in FALLBACK_AI_MODELS if m != primary_model]
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -100,12 +100,12 @@ async def _call_dogai(system_prompt: str, user_prompt: str, json_mode: bool = Tr
                     raise
                 last_exc = exc
             except (httpx.TimeoutException, httpx.TransportError) as exc:
-                print(f"[DogAI] Таймаут/сеть на модели {model_name}, пробуем резервный канал: {exc!r}")
+                print(f"[AI] Таймаут/сеть на модели {model_name}, пробуем резервный канал: {exc!r}")
                 last_exc = exc
 
     if last_exc:
         raise last_exc
-    raise RuntimeError("Не удалось получить ответ от DogAI")
+    raise RuntimeError("Не удалось получить ответ от ИИ-сервиса")
 
 
 async def parse_raw_vacancy_text(raw_text: str, lang: str = "ru") -> dict:
@@ -114,7 +114,7 @@ async def parse_raw_vacancy_text(raw_text: str, lang: str = "ru") -> dict:
     if not cleaned:
         raise ValueError("Вставьте текст вакансии для разбора")
 
-    if not is_dogai_configured():
+    if not is_ai_configured():
         return _fallback_parse_raw_vacancy(cleaned)
 
     lang_label = "русском" if lang == "ru" else "английском (English)"
@@ -134,7 +134,7 @@ async def parse_raw_vacancy_text(raw_text: str, lang: str = "ru") -> dict:
     )
 
     try:
-        content = await _call_dogai(system_prompt, cleaned[:12000], json_mode=True)
+        content = await _call_llm(system_prompt, cleaned[:12000], json_mode=True)
         parsed = _extract_json(content)
         fallback = _fallback_parse_raw_vacancy(cleaned)
         return {
@@ -145,7 +145,7 @@ async def parse_raw_vacancy_text(raw_text: str, lang: str = "ru") -> dict:
             "candidate_profile": str(parsed.get("candidate_profile") or fallback["candidate_profile"]).strip(),
         }
     except Exception as exc:
-        print(f"[DogAI] Ошибка разбора текста вакансии, используем локальный парсер: {exc!r}")
+        print(f"[AI] Ошибка разбора текста вакансии, используем локальный парсер: {exc!r}")
         return _fallback_parse_raw_vacancy(cleaned)
 
 
@@ -160,7 +160,7 @@ async def analyze_vacancy(vacancy_data: dict, lang: str = "ru") -> dict:
         f"Портрет кандидата и фильтры: {vacancy_data.get('candidate_profile', '')}"
     )
 
-    if not is_dogai_configured():
+    if not is_ai_configured():
         return _fallback_vacancy_analysis(vacancy_data)
 
     system_prompt = (
@@ -173,14 +173,14 @@ async def analyze_vacancy(vacancy_data: dict, lang: str = "ru") -> dict:
     )
 
     try:
-        content = await _call_dogai(system_prompt, raw_text, json_mode=True)
+        content = await _call_llm(system_prompt, raw_text, json_mode=True)
         parsed = _extract_json(content)
         return {
             "theses": [str(x) for x in parsed.get("theses", [])][:8],
             "filters": [str(x) for x in parsed.get("filters", [])][:12],
         }
     except Exception as exc:
-        print(f"[DogAI] Ошибка анализа вакансии, используем резервный разбор: {exc!r}")
+        print(f"[AI] Ошибка анализа вакансии, используем резервный разбор: {exc!r}")
         return _fallback_vacancy_analysis(vacancy_data)
 
 
@@ -194,7 +194,7 @@ async def evaluate_resume(
     """Шаг 4 логики: сверяет резюме с вакансией и выдает релевантность строго по фактам."""
     lang_label = "русском" if lang == "ru" else "английском (English)"
 
-    if not is_dogai_configured():
+    if not is_ai_configured():
         return _fallback_resume_evaluation(vacancy_data, resume_text, preset_name, preset_contacts, lang)
 
     system_prompt = (
@@ -227,7 +227,7 @@ async def evaluate_resume(
     )
 
     try:
-        content = await _call_dogai(system_prompt, user_prompt, json_mode=True)
+        content = await _call_llm(system_prompt, user_prompt, json_mode=True)
         parsed = _extract_json(content)
         score = max(0, min(100, int(parsed.get("score", 0))))
         verdict = parsed.get("verdict", "")
@@ -252,7 +252,7 @@ async def evaluate_resume(
             "missing": [str(x) for x in parsed.get("missing", [])],
         }
     except Exception as exc:
-        print(f"[DogAI] Ошибка оценки резюме, используем резервный разбор: {exc!r}")
+        print(f"[AI] Ошибка оценки резюме, используем резервный разбор: {exc!r}")
         return _fallback_resume_evaluation(vacancy_data, resume_text, preset_name, preset_contacts, lang)
 
 
@@ -266,7 +266,7 @@ async def generate_cover_letter(
     """Шаг 5 логики: формирует сопроводительное/рекомендательное письмо для ЛПР/заказчика."""
     lang_label = "русском" if lang == "ru" else "английском (English)"
 
-    if not is_dogai_configured():
+    if not is_ai_configured():
         return render_template(
             template,
             name=candidate_data.get("full_name", ""),
@@ -299,9 +299,9 @@ async def generate_cover_letter(
     )
 
     try:
-        return (await _call_dogai(system_prompt, user_prompt, json_mode=False)).strip()
+        return (await _call_llm(system_prompt, user_prompt, json_mode=False)).strip()
     except Exception as exc:
-        print(f"[DogAI] Ошибка генерации письма: {exc}")
+        print(f"[AI] Ошибка генерации письма: {exc}")
         return render_template(
             template,
             name=candidate_data.get("full_name", ""),
@@ -320,7 +320,7 @@ def render_template(template: str, **kwargs) -> str:
     return result.strip()
 
 
-# --- Вспомогательные функции (извлечение контактов и локальный fallback без ключа DogAI) ---
+# --- Вспомогательные функции (извлечение контактов и локальный fallback без ключа ИИ) ---
 
 
 def _extract_contacts_regex(text: str) -> dict:
@@ -446,12 +446,12 @@ def _fallback_resume_evaluation(
     if lang == "en":
         summary = (
             f"Matched {len(matched)} of {len(filters)} vacancy filters ({score}%). "
-            "Demo keyword mode active (set DOGAI_API_KEY in backend/.env for full DogAI LLM analysis)."
+            "Demo keyword mode active (set AI_API_KEY in backend/.env for full LLM analysis)."
         )
     else:
         summary = (
             f"Совпало критериев вакансии: {len(matched)} из {len(filters)} ({score}%). "
-            "Работает демо-режим (укажите DOGAI_API_KEY в backend/.env для полноценного анализа через DogAI)."
+            "Работает демо-режим (укажите AI_API_KEY в backend/.env для полноценного ИИ-анализа)."
         )
 
     return {

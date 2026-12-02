@@ -11,13 +11,49 @@ function setLang(l) {
   localStorage.setItem('hrai_lang', l)
 }
 
-const health = ref({ dogai_configured: false, hh_oauth_ready: false, hh_token_configured: false, hh_account: '' })
+const health = ref({
+  ai_configured: false,
+  hh_oauth_ready: false,
+  hh_token_configured: false,
+  hh_account: ''
+})
 const vacancies = ref([])
 const activeVacancy = ref(null)
-const loading = ref(false)
-const errorMsg = ref('')
 
-// Создание вакансии
+// Состояние загрузки (какая кнопка нажата + понятный текст операции) и уведомления
+const busyKey = ref('')
+const busyLabel = ref('')
+const loading = computed(() => Boolean(busyKey.value))
+const errorMsg = ref('')
+const okMsg = ref('')
+let okTimer = null
+
+function notifyOk(msg) {
+  okMsg.value = msg
+  if (okTimer) clearTimeout(okTimer)
+  okTimer = setTimeout(() => {
+    if (okMsg.value === msg) okMsg.value = ''
+  }, 4500)
+}
+
+async function runAction(key, label, fn) {
+  if (busyKey.value) return
+  busyKey.value = key
+  busyLabel.value = label
+  errorMsg.value = ''
+  try {
+    return await fn()
+  } catch (e) {
+    okMsg.value = ''
+    errorMsg.value = e.message || String(e)
+    throw e
+  } finally {
+    busyKey.value = ''
+    busyLabel.value = ''
+  }
+}
+
+// Форма создания новой вакансии
 const showNewForm = ref(false)
 const hhImportInput = ref('')
 const showRawParser = ref(false)
@@ -33,17 +69,36 @@ const vacForm = ref({
   auto_reject: false
 })
 
-// Панели редактирования вакансии, шаблонов, добавления и поиска резюме
+// Черновик редактирования вводных и фильтров вакансии (чтобы «Отмена» не портила карточку)
 const showEditVacancy = ref(false)
-const editThesesText = ref('')
-const editFiltersText = ref('')
+const editVacForm = ref({
+  title: '',
+  company_description: '',
+  responsibilities: '',
+  requirements: '',
+  candidate_profile: '',
+  thesesText: '',
+  filtersText: ''
+})
 
+// Черновик шаблонов и настроек hh.ru
 const showTemplates = ref(false)
-const showResumeBox = ref(false)
+const tplForm = ref({
+  hh_vacancy_id: '',
+  auto_sync_hh: false,
+  auto_reject: false,
+  invite_template: '',
+  reject_template: '',
+  letter_template: ''
+})
 
+// Добавление резюме и редактирование контактов кандидата
+const showResumeBox = ref(false)
 const resumeInputName = ref('')
 const resumeInputText = ref('')
+
 const editingContactsId = ref(null)
+const contactsDraft = ref({ phone: '', email: '', telegram: '', whatsapp: '', hh_url: '' })
 const copiedId = ref('')
 
 let pollTimer = null
@@ -54,17 +109,24 @@ onMounted(async () => {
     errorMsg.value = `hh.ru OAuth: ${params.get('hh_error')}`
     window.history.replaceState({}, '', window.location.pathname)
   } else if (params.get('hh_connected')) {
+    notifyOk('hh.ru подключен!')
     window.history.replaceState({}, '', window.location.pathname)
   }
-  try {
+
+  await runAction('init', t.value.busyInit, async () => {
     health.value = await api.health()
     await loadVacancies()
-  } catch (e) {
-    errorMsg.value = e.message
-  }
-  // Мягкое обновление списка при включенной фоновой синхронизации hh.ru
+  }).catch(() => {})
+
+  // Мягкое фоновое обновление списка кандидатов при включенной автоподгрузке hh.ru
   pollTimer = setInterval(async () => {
-    if (activeVacancy.value?.auto_sync_hh && !loading.value && !showEditVacancy.value && !showTemplates.value) {
+    if (
+      activeVacancy.value?.auto_sync_hh &&
+      !loading.value &&
+      !showEditVacancy.value &&
+      !showTemplates.value &&
+      !editingContactsId.value
+    ) {
       try {
         activeVacancy.value = await api.getVacancy(activeVacancy.value.id)
       } catch (_) {}
@@ -74,90 +136,133 @@ onMounted(async () => {
 
 onUnmounted(() => {
   if (pollTimer) clearInterval(pollTimer)
+  if (okTimer) clearTimeout(okTimer)
 })
 
 async function loadVacancies() {
   vacancies.value = await api.listVacancies()
   if (vacancies.value.length && !activeVacancy.value) {
-    await selectVacancy(vacancies.value[0].id)
+    activeVacancy.value = await api.getVacancy(vacancies.value[0].id)
   } else if (!vacancies.value.length) {
     activeVacancy.value = null
     showNewForm.value = true
   }
 }
 
-async function selectVacancy(id) {
+function openNewVacancyForm() {
   errorMsg.value = ''
-  showNewForm.value = false
+  okMsg.value = ''
   showEditVacancy.value = false
-  activeVacancy.value = await api.getVacancy(id)
-  syncEditStrings()
+  showTemplates.value = false
+  showResumeBox.value = false
+  showNewForm.value = true
 }
 
-function syncEditStrings() {
+async function selectVacancy(id) {
+  if (loading.value) return
+  showNewForm.value = false
+  showEditVacancy.value = false
+  showTemplates.value = false
+  showResumeBox.value = false
+  editingContactsId.value = null
+  await runAction('select_vac_' + id, t.value.busySelectVacancy, async () => {
+    activeVacancy.value = await api.getVacancy(id)
+  }).catch(() => {})
+}
+
+function toggleEditVacancyPanel() {
   if (!activeVacancy.value) return
-  editThesesText.value = (activeVacancy.value.ai_theses || []).join('\n')
-  editFiltersText.value = (activeVacancy.value.ai_filters || []).join('\n')
+  if (showEditVacancy.value) {
+    showEditVacancy.value = false
+    return
+  }
+  const v = activeVacancy.value
+  editVacForm.value = {
+    title: v.title || '',
+    company_description: v.company_description || '',
+    responsibilities: v.responsibilities || '',
+    requirements: v.requirements || '',
+    candidate_profile: v.candidate_profile || '',
+    thesesText: (v.ai_theses || []).join('\n'),
+    filtersText: (v.ai_filters || []).join('\n')
+  }
+  showTemplates.value = false
+  showEditVacancy.value = true
+}
+
+function toggleTemplatesPanel() {
+  if (!activeVacancy.value) return
+  if (showTemplates.value) {
+    showTemplates.value = false
+    return
+  }
+  const v = activeVacancy.value
+  tplForm.value = {
+    hh_vacancy_id: v.hh_vacancy_id || '',
+    auto_sync_hh: Boolean(v.auto_sync_hh),
+    auto_reject: Boolean(v.auto_reject),
+    invite_template: v.invite_template || '',
+    reject_template: v.reject_template || '',
+    letter_template: v.letter_template || ''
+  }
+  showEditVacancy.value = false
+  showTemplates.value = true
 }
 
 async function handleHhLogin() {
-  errorMsg.value = ''
-  try {
+  await runAction('hh_login', t.value.busyHhOauth, async () => {
     const { url } = await api.getHhOauthUrl()
     window.location.href = url
-  } catch (e) {
-    errorMsg.value = e.message
-  }
+  }).catch(() => {})
 }
 
 async function handleHhLogout() {
-  try {
+  await runAction('hh_logout', t.value.busyHhOauth, async () => {
     const st = await api.logoutHh()
     Object.assign(health.value, st)
-  } catch (e) {
-    errorMsg.value = e.message
-  }
+    notifyOk(t.value.doneHhDisconnected)
+  }).catch(() => {})
 }
 
 async function handleImportHh() {
-  if (!hhImportInput.value.trim()) return
-  loading.value = true
-  errorMsg.value = ''
-  try {
+  if (!hhImportInput.value.trim()) {
+    errorMsg.value = t.value.enterHhUrlHint
+    return
+  }
+  await runAction('import_hh', t.value.busyImportHh, async () => {
     const imported = await api.importHhVacancy(hhImportInput.value)
     Object.assign(vacForm.value, imported)
-  } catch (e) {
-    errorMsg.value = e.message
+    notifyOk(t.value.doneHhImported)
+  }).catch(() => {
     showRawParser.value = true
-  } finally {
-    loading.value = false
-  }
+  })
 }
 
 async function handleParseRawVacancy() {
-  if (!rawVacancyText.value.trim()) return
-  loading.value = true
-  errorMsg.value = ''
-  try {
+  if (!rawVacancyText.value.trim()) {
+    errorMsg.value = t.value.enterRawTextHint
+    return
+  }
+  await runAction('parse_raw', t.value.busyParseRaw, async () => {
     const parsed = await api.parseVacancyText(rawVacancyText.value, lang.value)
     Object.assign(vacForm.value, parsed)
-    const idMatch = hhImportInput.value.match(/vacancy\/(\d{6,12})/) || rawVacancyText.value.match(/vacancy\/(\d{6,12})/)
+    const idMatch =
+      hhImportInput.value.match(/vacancy\/(\d{6,12})/) ||
+      rawVacancyText.value.match(/vacancy\/(\d{6,12})/)
     if (idMatch && !vacForm.value.hh_vacancy_id) {
       vacForm.value.hh_vacancy_id = idMatch[1]
     }
     showRawParser.value = false
-  } catch (e) {
-    errorMsg.value = e.message
-  } finally {
-    loading.value = false
-  }
+    notifyOk(t.value.doneRawParsed)
+  }).catch(() => {})
 }
 
 async function handleCreateVacancy() {
-  if (!vacForm.value.title.trim()) return
-  loading.value = true
-  errorMsg.value = ''
-  try {
+  if (!vacForm.value.title.trim()) {
+    errorMsg.value = t.value.enterTitleHint
+    return
+  }
+  await runAction('create_vac', t.value.busyCreateVacancy, async () => {
     const created = await api.createVacancy({ ...vacForm.value, lang: lang.value })
     vacForm.value = {
       title: '',
@@ -169,104 +274,101 @@ async function handleCreateVacancy() {
       auto_sync_hh: false,
       auto_reject: false
     }
+    hhImportInput.value = ''
+    rawVacancyText.value = ''
+    showRawParser.value = false
     showNewForm.value = false
-    await loadVacancies()
+    vacancies.value = await api.listVacancies()
     activeVacancy.value = created
-    syncEditStrings()
-  } catch (e) {
-    errorMsg.value = e.message
-  } finally {
-    loading.value = false
-  }
+    notifyOk(t.value.doneVacancyCreated)
+  }).catch(() => {})
 }
 
 async function handleSaveVacancyInputs() {
   if (!activeVacancy.value) return
-  loading.value = true
-  errorMsg.value = ''
-  try {
-    const v = activeVacancy.value
-    const theses = editThesesText.value.split('\n').map((s) => s.trim()).filter(Boolean)
-    const filters = editFiltersText.value.split('\n').map((s) => s.trim()).filter(Boolean)
-    activeVacancy.value = await api.updateVacancy(v.id, {
-      title: v.title,
-      company_description: v.company_description,
-      responsibilities: v.responsibilities,
-      requirements: v.requirements,
-      candidate_profile: v.candidate_profile,
+  if (!editVacForm.value.title.trim()) {
+    errorMsg.value = t.value.enterTitleHint
+    return
+  }
+  await runAction('save_vac', t.value.busySaveVacancy, async () => {
+    const theses = editVacForm.value.thesesText.split('\n').map((s) => s.trim()).filter(Boolean)
+    const filters = editVacForm.value.filtersText.split('\n').map((s) => s.trim()).filter(Boolean)
+    activeVacancy.value = await api.updateVacancy(activeVacancy.value.id, {
+      title: editVacForm.value.title,
+      company_description: editVacForm.value.company_description,
+      responsibilities: editVacForm.value.responsibilities,
+      requirements: editVacForm.value.requirements,
+      candidate_profile: editVacForm.value.candidate_profile,
       ai_theses: theses,
       ai_filters: filters
     })
-    syncEditStrings()
     showEditVacancy.value = false
-    await loadVacancies()
-  } catch (e) {
-    errorMsg.value = e.message
-  } finally {
-    loading.value = false
-  }
+    vacancies.value = await api.listVacancies()
+    notifyOk(t.value.doneVacancySaved)
+  }).catch(() => {})
 }
 
 async function handleReanalyze() {
   if (!activeVacancy.value) return
-  loading.value = true
-  errorMsg.value = ''
-  try {
+  await runAction('reanalyze', t.value.busyReanalyze, async () => {
     activeVacancy.value = await api.reanalyzeVacancy(activeVacancy.value.id, lang.value)
-    syncEditStrings()
-  } catch (e) {
-    errorMsg.value = e.message
-  } finally {
-    loading.value = false
-  }
+    if (showEditVacancy.value) {
+      editVacForm.value.thesesText = (activeVacancy.value.ai_theses || []).join('\n')
+      editVacForm.value.filtersText = (activeVacancy.value.ai_filters || []).join('\n')
+    }
+    notifyOk(t.value.doneReanalyzed)
+  }).catch(() => {})
 }
 
 async function handleResetTemplates(tplLang) {
   if (!activeVacancy.value) return
-  loading.value = true
-  try {
-    activeVacancy.value = await api.resetTemplates(activeVacancy.value.id, tplLang)
-  } catch (e) {
-    errorMsg.value = e.message
-  } finally {
-    loading.value = false
-  }
+  await runAction('reset_tpl_' + tplLang, t.value.busyResetTpl, async () => {
+    const updated = await api.resetTemplates(activeVacancy.value.id, tplLang)
+    activeVacancy.value = updated
+    tplForm.value.invite_template = updated.invite_template || ''
+    tplForm.value.reject_template = updated.reject_template || ''
+    tplForm.value.letter_template = updated.letter_template || ''
+    notifyOk(`${t.value.doneTplReset} (${tplLang.toUpperCase()})`)
+  }).catch(() => {})
 }
 
 async function handleSaveSettings() {
   if (!activeVacancy.value) return
-  loading.value = true
-  try {
-    const v = activeVacancy.value
-    activeVacancy.value = await api.updateVacancy(v.id, {
-      hh_vacancy_id: v.hh_vacancy_id,
-      auto_sync_hh: v.auto_sync_hh,
-      auto_reject: v.auto_reject,
-      invite_template: v.invite_template,
-      reject_template: v.reject_template,
-      letter_template: v.letter_template
+  await runAction('save_tpl', t.value.busySaveTpl, async () => {
+    activeVacancy.value = await api.updateVacancy(activeVacancy.value.id, {
+      hh_vacancy_id: tplForm.value.hh_vacancy_id,
+      auto_sync_hh: tplForm.value.auto_sync_hh,
+      auto_reject: tplForm.value.auto_reject,
+      invite_template: tplForm.value.invite_template,
+      reject_template: tplForm.value.reject_template,
+      letter_template: tplForm.value.letter_template
     })
     showTemplates.value = false
-  } catch (e) {
-    errorMsg.value = e.message
-  } finally {
-    loading.value = false
-  }
+    notifyOk(t.value.doneTplSaved)
+  }).catch(() => {})
 }
 
 async function handleDeleteVacancy() {
   if (!activeVacancy.value) return
-  await api.deleteVacancy(activeVacancy.value.id)
-  activeVacancy.value = null
-  await loadVacancies()
+  if (!window.confirm(t.value.confirmDeleteVacancy)) return
+  await runAction('del_vac', t.value.busyDeleteVacancy, async () => {
+    await api.deleteVacancy(activeVacancy.value.id)
+    activeVacancy.value = null
+    showEditVacancy.value = false
+    showTemplates.value = false
+    await loadVacancies()
+    notifyOk(t.value.doneVacancyDeleted)
+  }).catch(() => {})
 }
 
 async function handleAddResumeText() {
-  if (!resumeInputText.value.trim() || !activeVacancy.value) return
-  loading.value = true
-  errorMsg.value = ''
-  try {
-    await api.addCandidate(activeVacancy.value.id, {
+  if (!activeVacancy.value) return
+  if (!resumeInputText.value.trim()) {
+    errorMsg.value = t.value.enterResumeHint
+    return
+  }
+  await runAction('add_resume', t.value.busyEvaluateResume, async () => {
+    const added = await api.addCandidate(activeVacancy.value.id, {
       full_name: resumeInputName.value,
       resume_text: resumeInputText.value,
       source: 'manual',
@@ -275,110 +377,118 @@ async function handleAddResumeText() {
     resumeInputName.value = ''
     resumeInputText.value = ''
     showResumeBox.value = false
-    await selectVacancy(activeVacancy.value.id)
-    await loadVacancies()
-  } catch (e) {
-    errorMsg.value = e.message
-  } finally {
-    loading.value = false
-  }
+    activeVacancy.value = await api.getVacancy(activeVacancy.value.id)
+    vacancies.value = await api.listVacancies()
+    notifyOk(`${t.value.doneCandidateAdded}: ${added.full_name} (${added.relevance_score}%)`)
+  }).catch(() => {})
 }
 
 async function handleFilesUpload(event) {
   const files = Array.from(event.target.files || [])
+  event.target.value = ''
   if (!files.length || !activeVacancy.value) return
-  loading.value = true
-  errorMsg.value = ''
-  try {
-    await api.uploadResumes(activeVacancy.value.id, files, lang.value)
-    await selectVacancy(activeVacancy.value.id)
-    await loadVacancies()
-  } catch (e) {
-    errorMsg.value = e.message
-  } finally {
-    event.target.value = ''
-    loading.value = false
-  }
+  await runAction('upload_files', `${t.value.busyUploadFiles} (${files.length})`, async () => {
+    const res = await api.uploadResumes(activeVacancy.value.id, files, lang.value)
+    activeVacancy.value = await api.getVacancy(activeVacancy.value.id)
+    vacancies.value = await api.listVacancies()
+    notifyOk(`${t.value.doneFilesUploaded} ${res.added_count}`)
+  }).catch(() => {})
 }
 
 async function handleSyncHh() {
   if (!activeVacancy.value) return
-  loading.value = true
-  errorMsg.value = ''
-  try {
-    await api.syncHh(activeVacancy.value.id, lang.value)
-    await selectVacancy(activeVacancy.value.id)
-    await loadVacancies()
-  } catch (e) {
-    errorMsg.value = e.message
-  } finally {
-    loading.value = false
-  }
+  await runAction('sync_hh', t.value.busySyncHh, async () => {
+    const res = await api.syncHh(activeVacancy.value.id, lang.value)
+    activeVacancy.value = await api.getVacancy(activeVacancy.value.id)
+    vacancies.value = await api.listVacancies()
+    if (res.added_count > 0) {
+      notifyOk(`${t.value.doneSyncHhCount} ${res.added_count}`)
+    } else {
+      notifyOk(t.value.doneSyncHhZero)
+    }
+  }).catch(() => {})
 }
 
 function toggleEditContacts(cand) {
-  cand.contacts = cand.contacts || { phone: '', email: '', telegram: '', whatsapp: '', hh_url: '' }
-  editingContactsId.value = editingContactsId.value === cand.id ? null : cand.id
+  if (editingContactsId.value === cand.id) {
+    editingContactsId.value = null
+    return
+  }
+  const c = cand.contacts || {}
+  contactsDraft.value = {
+    phone: c.phone || '',
+    email: c.email || '',
+    telegram: c.telegram || '',
+    whatsapp: c.whatsapp || '',
+    hh_url: c.hh_url || ''
+  }
+  editingContactsId.value = cand.id
 }
 
 async function handleSaveContacts(cand) {
-  const updated = await api.updateCandidate(cand.id, { contacts: cand.contacts })
-  Object.assign(cand, updated)
-  editingContactsId.value = null
+  await runAction('save_contacts_' + cand.id, t.value.busySaveContacts, async () => {
+    const merged = { ...(cand.contacts || {}), ...contactsDraft.value }
+    const updated = await api.updateCandidate(cand.id, { contacts: merged })
+    Object.assign(cand, updated)
+    editingContactsId.value = null
+    notifyOk(t.value.doneContactsSaved)
+  }).catch(() => {})
 }
 
 async function setCandidateStatus(cand, status) {
-  loading.value = true
-  try {
+  await runAction(`status_${status}_${cand.id}`, t.value.busyUpdateStatus, async () => {
     const updated = await api.updateCandidate(cand.id, {
       status,
       outreach_message: cand.outreach_message,
       send_to_hh: true
     })
     Object.assign(cand, updated)
-  } catch (e) {
-    errorMsg.value = e.message
-  } finally {
-    loading.value = false
-  }
+    const statusLabel = t.value['status_' + status] || status
+    notifyOk(updated.hh_sent ? `${t.value.doneStatusSentHh} (${statusLabel})` : `${t.value.doneStatusSaved}: ${statusLabel}`)
+  }).catch(() => {})
 }
 
 async function handleSaveComment(cand) {
-  const updated = await api.updateCandidate(cand.id, {
-    recruiter_comment: cand.recruiter_comment || ''
-  })
-  Object.assign(cand, updated)
+  await runAction('save_comment_' + cand.id, t.value.busySaveComment, async () => {
+    const updated = await api.updateCandidate(cand.id, {
+      recruiter_comment: cand.recruiter_comment || ''
+    })
+    Object.assign(cand, updated)
+    notifyOk(t.value.doneCommentSaved)
+  }).catch(() => {})
 }
 
 async function handleGenerateLetter(cand) {
-  loading.value = true
-  errorMsg.value = ''
-  try {
+  await runAction('gen_letter_' + cand.id, t.value.busyGenLetter, async () => {
     const updated = await api.generateCoverLetter(cand.id, {
       recruiter_comment: cand.recruiter_comment || '',
       template: activeVacancy.value.letter_template || '',
       lang: lang.value
     })
     Object.assign(cand, updated)
-  } catch (e) {
-    errorMsg.value = e.message
-  } finally {
-    loading.value = false
-  }
+    notifyOk(t.value.doneLetterGenerated)
+  }).catch(() => {})
 }
 
 async function handleSaveLetter(cand) {
-  const updated = await api.updateCandidate(cand.id, {
-    recruiter_comment: cand.recruiter_comment,
-    cover_letter: cand.cover_letter
-  })
-  Object.assign(cand, updated)
+  await runAction('save_letter_' + cand.id, t.value.busySaveLetter, async () => {
+    const updated = await api.updateCandidate(cand.id, {
+      recruiter_comment: cand.recruiter_comment || '',
+      cover_letter: cand.cover_letter || ''
+    })
+    Object.assign(cand, updated)
+    notifyOk(t.value.doneLetterSaved)
+  }).catch(() => {})
 }
 
 async function handleRemoveCandidate(candId) {
-  await api.deleteCandidate(candId)
-  await selectVacancy(activeVacancy.value.id)
-  await loadVacancies()
+  if (!window.confirm(t.value.confirmDeleteCandidate)) return
+  await runAction('del_cand_' + candId, t.value.busyDeleteCandidate, async () => {
+    await api.deleteCandidate(candId)
+    activeVacancy.value = await api.getVacancy(activeVacancy.value.id)
+    vacancies.value = await api.listVacancies()
+    notifyOk(t.value.doneCandidateDeleted)
+  }).catch(() => {})
 }
 
 function hasAnyContact(cand) {
@@ -386,8 +496,17 @@ function hasAnyContact(cand) {
   return Boolean(c.phone || c.email || c.telegram || c.whatsapp || c.hh_url)
 }
 
-function copyText(text, key) {
-  navigator.clipboard.writeText(text || '')
+async function copyText(text, key) {
+  try {
+    await navigator.clipboard.writeText(text || '')
+  } catch (_) {
+    const ta = document.createElement('textarea')
+    ta.value = text || ''
+    document.body.appendChild(ta)
+    ta.select()
+    document.execCommand('copy')
+    document.body.removeChild(ta)
+  }
   copiedId.value = key
   setTimeout(() => {
     if (copiedId.value === key) copiedId.value = ''
@@ -395,7 +514,7 @@ function copyText(text, key) {
 }
 
 function telegramHref(cand) {
-  const tg = (cand.contacts?.telegram || '').replace(/^@/, '')
+  const tg = (cand.contacts?.telegram || '').replace(/^@/, '').trim()
   if (!tg) return ''
   return `https://t.me/${tg}?text=${encodeURIComponent(cand.outreach_message || '')}`
 }
@@ -407,7 +526,7 @@ function whatsappHref(cand) {
 }
 
 function emailHref(cand) {
-  const email = cand.contacts?.email
+  const email = (cand.contacts?.email || '').trim()
   if (!email) return ''
   const subj = encodeURIComponent(activeVacancy.value?.title || 'Job Opportunity')
   const body = encodeURIComponent(cand.outreach_message || '')
@@ -428,14 +547,16 @@ function emailHref(cand) {
           <button
             style="background: none; border: none; cursor: pointer; margin-left: 4px; color: inherit"
             :title="t.hhDisconnectTitle"
+            :disabled="loading"
             @click="handleHhLogout"
           >✕</button>
         </span>
-        <button v-else-if="health.hh_oauth_ready" class="btn" @click="handleHhLogin">
+        <button v-else-if="health.hh_oauth_ready" class="btn" :disabled="loading" @click="handleHhLogin">
+          <span v-if="busyKey === 'hh_login'" class="spinner"></span>
           {{ t.hhConnectBtn }}
         </button>
-        <span class="status-pill" :class="health.dogai_configured ? 'ok' : 'demo'">
-          {{ health.dogai_configured ? t.dogaiOnline : t.dogaiDemo }}
+        <span class="status-pill" :class="health.ai_configured ? 'ok' : 'demo'">
+          {{ health.ai_configured ? t.aiOnline : t.aiDemo }}
         </span>
         <div class="lang-switch">
           <button :class="{ active: lang === 'ru' }" @click="setLang('ru')">RU</button>
@@ -449,7 +570,9 @@ function emailHref(cand) {
       <aside class="sidebar">
         <div class="between">
           <h3 style="margin: 0">{{ t.vacancies }}</h3>
-          <button class="btn btn-primary" @click="showNewForm = true">{{ t.newVacancy }}</button>
+          <button class="btn btn-primary" :disabled="loading" @click="openNewVacancyForm">
+            {{ t.newVacancy }}
+          </button>
         </div>
 
         <div class="vac-list">
@@ -460,16 +583,35 @@ function emailHref(cand) {
             :class="{ active: activeVacancy?.id === v.id && !showNewForm }"
             @click="selectVacancy(v.id)"
           >
-            <div class="vac-item-title">{{ v.title }}</div>
+            <div class="between">
+              <div class="vac-item-title">{{ v.title }}</div>
+              <span v-if="busyKey === 'select_vac_' + v.id" class="spinner"></span>
+            </div>
             <div class="vac-item-meta">{{ t.candidates }}: {{ v.candidates_count }}</div>
           </div>
-          <p v-if="!vacancies.length" class="muted">{{ t.noVacancies }}</p>
+          <p v-if="!vacancies.length && !loading" class="muted">{{ t.noVacancies }}</p>
         </div>
       </aside>
 
       <!-- Основная рабочая область -->
       <section class="main-col">
-        <div v-if="errorMsg" class="error-bar">{{ errorMsg }}</div>
+        <!-- Плавающий индикатор обращения к API / ИИ -->
+        <div v-if="loading" class="loading-bar" role="status" aria-live="polite">
+          <span class="spinner"></span>
+          <span>{{ busyLabel }}</span>
+        </div>
+
+        <!-- Уведомление об ошибке -->
+        <div v-if="errorMsg" class="error-bar" role="alert">
+          <span>{{ errorMsg }}</span>
+          <button class="bar-close" @click="errorMsg = ''">✕</button>
+        </div>
+
+        <!-- Уведомление об успешном действии -->
+        <div v-if="okMsg && !loading" class="ok-bar" role="status">
+          <span>✓ {{ okMsg }}</span>
+          <button class="bar-close" @click="okMsg = ''">✕</button>
+        </div>
 
         <!-- Форма новой вакансии -->
         <div v-if="showNewForm" class="card">
@@ -483,9 +625,10 @@ function emailHref(cand) {
               style="flex: 1"
             />
             <button class="btn" :disabled="loading" @click="handleImportHh">
+              <span v-if="busyKey === 'import_hh'" class="spinner"></span>
               {{ t.importHhBtn }}
             </button>
-            <button class="btn" type="button" @click="showRawParser = !showRawParser">
+            <button class="btn" type="button" :disabled="loading" @click="showRawParser = !showRawParser">
               {{ t.rawVacancyToggle }}
             </button>
           </div>
@@ -497,10 +640,13 @@ function emailHref(cand) {
               :placeholder="t.rawVacancyPlaceholder"
             ></textarea>
             <div class="row">
-              <button class="btn btn-primary" :disabled="loading || !rawVacancyText.trim()" @click="handleParseRawVacancy">
+              <button class="btn btn-primary" :disabled="loading" @click="handleParseRawVacancy">
+                <span v-if="busyKey === 'parse_raw'" class="spinner"></span>
                 {{ t.parseRawBtn }}
               </button>
-              <button class="btn" type="button" @click="showRawParser = false">{{ t.cancelBtn }}</button>
+              <button class="btn" type="button" :disabled="loading" @click="showRawParser = false">
+                {{ t.cancelBtn }}
+              </button>
             </div>
           </div>
 
@@ -536,10 +682,17 @@ function emailHref(cand) {
               </label>
             </div>
             <div class="row">
-              <button class="btn btn-primary" :disabled="loading || !vacForm.title" @click="handleCreateVacancy">
+              <button
+                class="btn btn-primary"
+                :disabled="loading || !vacForm.title.trim()"
+                @click="handleCreateVacancy"
+              >
+                <span v-if="busyKey === 'create_vac'" class="spinner"></span>
                 {{ t.createBtn }}
               </button>
-              <button v-if="activeVacancy" class="btn" @click="showNewForm = false">{{ t.cancelBtn }}</button>
+              <button v-if="activeVacancy" class="btn" :disabled="loading" @click="showNewForm = false">
+                {{ t.cancelBtn }}
+              </button>
             </div>
           </div>
         </div>
@@ -555,10 +708,20 @@ function emailHref(cand) {
                 </div>
               </div>
               <div class="row">
-                <button class="btn" @click="showEditVacancy = !showEditVacancy">{{ t.editVacancyBtn }}</button>
-                <button class="btn" :disabled="loading" @click="handleReanalyze">{{ t.reanalyze }}</button>
-                <button class="btn" @click="showTemplates = !showTemplates">{{ t.templatesBtn }}</button>
-                <button class="btn btn-danger" @click="handleDeleteVacancy">{{ t.deleteVacancy }}</button>
+                <button class="btn" :disabled="loading" @click="toggleEditVacancyPanel">
+                  {{ t.editVacancyBtn }}
+                </button>
+                <button class="btn" :disabled="loading" @click="handleReanalyze">
+                  <span v-if="busyKey === 'reanalyze'" class="spinner"></span>
+                  {{ t.reanalyze }}
+                </button>
+                <button class="btn" :disabled="loading" @click="toggleTemplatesPanel">
+                  {{ t.templatesBtn }}
+                </button>
+                <button class="btn btn-danger" :disabled="loading" @click="handleDeleteVacancy">
+                  <span v-if="busyKey === 'del_vac'" class="spinner"></span>
+                  {{ t.deleteVacancy }}
+                </button>
               </div>
             </div>
 
@@ -581,39 +744,42 @@ function emailHref(cand) {
             <div v-if="showEditVacancy" class="sub-box form-grid">
               <div>
                 <label>{{ t.title }}</label>
-                <input v-model="activeVacancy.title" type="text" />
+                <input v-model="editVacForm.title" type="text" />
               </div>
               <div>
                 <label>{{ t.company }}</label>
-                <textarea v-model="activeVacancy.company_description" rows="2"></textarea>
+                <textarea v-model="editVacForm.company_description" rows="2"></textarea>
               </div>
               <div>
                 <label>{{ t.responsibilities }}</label>
-                <textarea v-model="activeVacancy.responsibilities" rows="3"></textarea>
+                <textarea v-model="editVacForm.responsibilities" rows="3"></textarea>
               </div>
               <div>
                 <label>{{ t.requirements }}</label>
-                <textarea v-model="activeVacancy.requirements" rows="3"></textarea>
+                <textarea v-model="editVacForm.requirements" rows="3"></textarea>
               </div>
               <div>
                 <label>{{ t.candidateProfile }}</label>
-                <textarea v-model="activeVacancy.candidate_profile" rows="2"></textarea>
+                <textarea v-model="editVacForm.candidate_profile" rows="2"></textarea>
               </div>
               <div class="row" style="align-items: flex-start">
                 <div style="flex: 1">
                   <label>{{ t.thesesEditLabel }}</label>
-                  <textarea v-model="editThesesText" rows="4"></textarea>
+                  <textarea v-model="editVacForm.thesesText" rows="4"></textarea>
                 </div>
                 <div style="flex: 1">
                   <label>{{ t.filtersEditLabel }}</label>
-                  <textarea v-model="editFiltersText" rows="4"></textarea>
+                  <textarea v-model="editVacForm.filtersText" rows="4"></textarea>
                 </div>
               </div>
               <div class="row">
                 <button class="btn btn-primary" :disabled="loading" @click="handleSaveVacancyInputs">
+                  <span v-if="busyKey === 'save_vac'" class="spinner"></span>
                   {{ t.saveVacancyBtn }}
                 </button>
-                <button class="btn" @click="showEditVacancy = false">{{ t.cancelBtn }}</button>
+                <button class="btn" :disabled="loading" @click="showEditVacancy = false">
+                  {{ t.cancelBtn }}
+                </button>
               </div>
             </div>
 
@@ -622,56 +788,75 @@ function emailHref(cand) {
               <div class="between">
                 <div style="flex: 1; min-width: 200px">
                   <label>{{ t.hhVacancyId }}</label>
-                  <input v-model="activeVacancy.hh_vacancy_id" type="text" placeholder="108452319" />
+                  <input v-model="tplForm.hh_vacancy_id" type="text" placeholder="108452319" />
                 </div>
                 <div class="row" style="margin-top: 16px">
-                  <button class="btn" @click="handleResetTemplates('ru')">{{ t.loadRuTpl }}</button>
-                  <button class="btn" @click="handleResetTemplates('en')">{{ t.loadEnTpl }}</button>
+                  <button class="btn" :disabled="loading" @click="handleResetTemplates('ru')">
+                    <span v-if="busyKey === 'reset_tpl_ru'" class="spinner"></span>
+                    {{ t.loadRuTpl }}
+                  </button>
+                  <button class="btn" :disabled="loading" @click="handleResetTemplates('en')">
+                    <span v-if="busyKey === 'reset_tpl_en'" class="spinner"></span>
+                    {{ t.loadEnTpl }}
+                  </button>
                 </div>
               </div>
               <div class="row">
                 <label class="row" style="color: var(--text); cursor: pointer">
-                  <input v-model="activeVacancy.auto_sync_hh" type="checkbox" />
+                  <input v-model="tplForm.auto_sync_hh" type="checkbox" />
                   {{ t.autoSyncHh }}
                 </label>
                 <label class="row" style="color: var(--text); cursor: pointer">
-                  <input v-model="activeVacancy.auto_reject" type="checkbox" />
+                  <input v-model="tplForm.auto_reject" type="checkbox" />
                   {{ t.autoReject }}
                 </label>
               </div>
               <div>
                 <label>{{ t.inviteTpl }}</label>
-                <textarea v-model="activeVacancy.invite_template" rows="2"></textarea>
+                <textarea v-model="tplForm.invite_template" rows="2"></textarea>
               </div>
               <div>
                 <label>{{ t.rejectTpl }}</label>
-                <textarea v-model="activeVacancy.reject_template" rows="2"></textarea>
+                <textarea v-model="tplForm.reject_template" rows="2"></textarea>
               </div>
               <div>
                 <label>{{ t.letterTpl }}</label>
-                <textarea v-model="activeVacancy.letter_template" rows="3"></textarea>
+                <textarea v-model="tplForm.letter_template" rows="3"></textarea>
               </div>
-              <div>
+              <div class="row">
                 <button class="btn btn-primary" :disabled="loading" @click="handleSaveSettings">
+                  <span v-if="busyKey === 'save_tpl'" class="spinner"></span>
                   {{ t.saveTemplates }}
+                </button>
+                <button class="btn" :disabled="loading" @click="showTemplates = false">
+                  {{ t.cancelBtn }}
                 </button>
               </div>
             </div>
           </div>
 
-          <!-- Панель загрузки резюме, откликов и поиска -->
+          <!-- Панель загрузки резюме и откликов -->
           <div class="card">
             <div class="between">
               <h3 style="margin: 0">{{ t.candidates }} ({{ activeVacancy.candidates?.length || 0 }})</h3>
               <div class="row">
-                <button class="btn btn-primary" @click="showResumeBox = !showResumeBox">
+                <button class="btn btn-primary" :disabled="loading" @click="showResumeBox = !showResumeBox">
                   {{ t.addResumeText }}
                 </button>
-                <label class="btn" style="margin: 0">
+                <label class="btn" :class="{ 'disabled-label': loading }" style="margin: 0">
+                  <span v-if="busyKey === 'upload_files'" class="spinner"></span>
                   {{ t.uploadFile }}
-                  <input type="file" multiple accept=".pdf,.docx,.txt" hidden @change="handleFilesUpload" />
+                  <input
+                    type="file"
+                    multiple
+                    accept=".pdf,.docx,.txt"
+                    hidden
+                    :disabled="loading"
+                    @change="handleFilesUpload"
+                  />
                 </label>
                 <button class="btn" :disabled="loading" @click="handleSyncHh">
+                  <span v-if="busyKey === 'sync_hh'" class="spinner"></span>
                   {{ t.syncHh }}
                 </button>
               </div>
@@ -687,10 +872,15 @@ function emailHref(cand) {
                 <textarea v-model="resumeInputText" rows="5" :placeholder="t.resumePlaceholder"></textarea>
               </div>
               <div class="row">
-                <button class="btn btn-primary" :disabled="loading || !resumeInputText" @click="handleAddResumeText">
+                <button
+                  class="btn btn-primary"
+                  :disabled="loading || !resumeInputText.trim()"
+                  @click="handleAddResumeText"
+                >
+                  <span v-if="busyKey === 'add_resume'" class="spinner"></span>
                   {{ t.analyzeBtn }}
                 </button>
-                <button class="btn" @click="showResumeBox = false">{{ t.cancelBtn }}</button>
+                <button class="btn" :disabled="loading" @click="showResumeBox = false">{{ t.cancelBtn }}</button>
               </div>
             </div>
 
@@ -709,8 +899,14 @@ function emailHref(cand) {
                   <span class="chip">{{ t['status_' + cand.status] || cand.status }}</span>
                   <span class="muted">({{ cand.source }})</span>
                 </div>
-                <button class="btn btn-danger" style="padding: 4px 8px" @click="handleRemoveCandidate(cand.id)">
-                  ✕
+                <button
+                  class="btn btn-danger"
+                  style="padding: 4px 8px"
+                  :disabled="loading"
+                  @click="handleRemoveCandidate(cand.id)"
+                >
+                  <span v-if="busyKey === 'del_cand_' + cand.id" class="spinner"></span>
+                  <span v-else>✕</span>
                 </button>
               </div>
 
@@ -723,18 +919,30 @@ function emailHref(cand) {
                 <span v-if="cand.contacts?.whatsapp" class="chip">WA: {{ cand.contacts.whatsapp }}</span>
                 <a v-if="cand.contacts?.hh_url" class="chip" :href="cand.contacts.hh_url" target="_blank">hh.ru ↗</a>
                 <span v-if="!hasAnyContact(cand)" class="muted">{{ t.noContacts }}</span>
-                <button class="btn" style="padding: 3px 8px; font-size: 12px" @click="toggleEditContacts(cand)">
+                <button
+                  class="btn"
+                  style="padding: 3px 8px; font-size: 12px"
+                  :disabled="loading"
+                  @click="toggleEditContacts(cand)"
+                >
                   {{ t.editContacts }}
                 </button>
               </div>
 
               <div v-if="editingContactsId === cand.id" class="sub-box">
                 <div class="row">
-                  <input v-model="cand.contacts.phone" type="text" placeholder="Телефон / Phone" style="flex: 1" />
-                  <input v-model="cand.contacts.email" type="text" placeholder="Email" style="flex: 1" />
-                  <input v-model="cand.contacts.telegram" type="text" placeholder="Telegram (@username)" style="flex: 1" />
-                  <input v-model="cand.contacts.whatsapp" type="text" placeholder="WhatsApp (7999...)" style="flex: 1" />
-                  <button class="btn btn-primary" @click="handleSaveContacts(cand)">{{ t.saveContacts }}</button>
+                  <input v-model="contactsDraft.phone" type="text" placeholder="Телефон / Phone" style="flex: 1" />
+                  <input v-model="contactsDraft.email" type="text" placeholder="Email" style="flex: 1" />
+                  <input v-model="contactsDraft.telegram" type="text" placeholder="Telegram (@username)" style="flex: 1" />
+                  <input v-model="contactsDraft.whatsapp" type="text" placeholder="WhatsApp (7999...)" style="flex: 1" />
+                  <input v-model="contactsDraft.hh_url" type="text" placeholder="Ссылка hh.ru" style="flex: 1" />
+                  <button class="btn btn-primary" :disabled="loading" @click="handleSaveContacts(cand)">
+                    <span v-if="busyKey === 'save_contacts_' + cand.id" class="spinner"></span>
+                    {{ t.saveContacts }}
+                  </button>
+                  <button class="btn" :disabled="loading" @click="editingContactsId = null">
+                    {{ t.cancelBtn }}
+                  </button>
                 </div>
               </div>
 
@@ -760,9 +968,11 @@ function emailHref(cand) {
                 <textarea v-model="cand.outreach_message" rows="2"></textarea>
                 <div class="row" style="margin-top: 6px">
                   <button class="btn btn-success" :disabled="loading" @click="setCandidateStatus(cand, 'invited')">
+                    <span v-if="busyKey === 'status_invited_' + cand.id" class="spinner"></span>
                     {{ t.inviteAction }}
                   </button>
                   <button class="btn btn-danger" :disabled="loading" @click="setCandidateStatus(cand, 'rejected')">
+                    <span v-if="busyKey === 'status_rejected_' + cand.id" class="spinner"></span>
                     {{ t.rejectAction }}
                   </button>
                   <button class="btn" @click="copyText(cand.outreach_message, 'out_' + cand.id)">
@@ -786,8 +996,12 @@ function emailHref(cand) {
                     :placeholder="t.commentPlaceholder"
                     style="flex: 1"
                   />
-                  <button class="btn" @click="handleSaveComment(cand)">{{ t.saveComment }}</button>
+                  <button class="btn" :disabled="loading" @click="handleSaveComment(cand)">
+                    <span v-if="busyKey === 'save_comment_' + cand.id" class="spinner"></span>
+                    {{ t.saveComment }}
+                  </button>
                   <button class="btn btn-primary" :disabled="loading" @click="handleGenerateLetter(cand)">
+                    <span v-if="busyKey === 'gen_letter_' + cand.id" class="spinner"></span>
                     {{ t.generateLetter }}
                   </button>
                 </div>
@@ -795,7 +1009,10 @@ function emailHref(cand) {
                 <div v-if="cand.cover_letter">
                   <textarea v-model="cand.cover_letter" rows="4"></textarea>
                   <div class="row" style="margin-top: 6px">
-                    <button class="btn" @click="handleSaveLetter(cand)">{{ t.saveLetter }}</button>
+                    <button class="btn" :disabled="loading" @click="handleSaveLetter(cand)">
+                      <span v-if="busyKey === 'save_letter_' + cand.id" class="spinner"></span>
+                      {{ t.saveLetter }}
+                    </button>
                     <button class="btn" @click="copyText(cand.cover_letter, 'let_' + cand.id)">
                       {{ copiedId === 'let_' + cand.id ? t.copied : t.copyBtn }}
                     </button>
