@@ -144,6 +144,20 @@ async function apiFetch(path, options = {}) {
   return data
 }
 
+function renderTemplateText(tpl, cand, vac) {
+  let result = tpl || ''
+  const vars = {
+    name: cand?.full_name || '',
+    vacancy: vac?.title || '',
+    summary: cand?.ai_summary || '',
+    matched: (cand?.matched_skills || []).join(', ')
+  }
+  for (const [k, v] of Object.entries(vars)) {
+    result = result.split(`{${k}}`).join(String(v))
+  }
+  return result.trim()
+}
+
 onMounted(async () => {
   await runAction('init', t.value.busyInit, async () => {
     vacancies.value = await apiFetch('/vacancies')
@@ -311,6 +325,18 @@ async function handleScanList() {
 
 async function setStatus(status) {
   if (!candidate.value) return
+  const vac = vacancies.value.find((v) => v.id === selectedVacancyId.value)
+  if (vac) {
+    const currentMsg = (candidate.value.outreach_message || '').trim()
+    const inviteMsg = renderTemplateText(vac.invite_template, candidate.value, vac)
+    const rejectMsg = renderTemplateText(vac.reject_template, candidate.value, vac)
+    if (status === 'rejected' && (!currentMsg || currentMsg === inviteMsg) && rejectMsg) {
+      candidate.value.outreach_message = rejectMsg
+    } else if (status === 'invited' && (!currentMsg || currentMsg === rejectMsg) && inviteMsg) {
+      candidate.value.outreach_message = inviteMsg
+    }
+  }
+
   await runAction('status_' + status, t.value.busyStatus, async () => {
     candidate.value = await apiFetch(`/candidates/${candidate.value.id}`, {
       method: 'PUT',
@@ -442,7 +468,7 @@ function copy(text, key) {
     <div v-if="error" class="err">{{ error }}</div>
 
     <div v-if="okMsg && !loading" class="batch-ok" style="margin-bottom: 8px">
-      ✓ {{ okMsg }}
+      {{ okMsg }}
     </div>
 
     <div class="field">
@@ -496,14 +522,14 @@ function copy(text, key) {
 
       <div class="tags" style="margin-top: 4px">
         <span v-if="candidate.contacts?.phone" class="tag">📞 {{ candidate.contacts.phone }}</span>
-        <span v-if="candidate.contacts?.email" class="tag">✉️ {{ candidate.contacts.email }}</span>
+        <span v-if="candidate.contacts?.email" class="tag">✉ {{ candidate.contacts.email }}</span>
         <span v-if="candidate.contacts?.telegram" class="tag">TG: @{{ candidate.contacts.telegram.replace(/^@/, '') }}</span>
       </div>
 
       <p class="summary">{{ candidate.ai_summary }}</p>
 
       <div v-if="candidate.matched_skills?.length" class="tags">
-        <span v-for="(s, i) in candidate.matched_skills" :key="i" class="tag ok">✓ {{ s }}</span>
+        <span v-for="(s, i) in candidate.matched_skills" :key="i" class="tag ok">+ {{ s }}</span>
       </div>
       <div v-if="candidate.missing_skills?.length" class="tags">
         <span v-for="(s, i) in candidate.missing_skills" :key="i" class="tag miss">— {{ s }}</span>

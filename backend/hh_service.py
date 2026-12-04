@@ -29,7 +29,7 @@ def _clean_user_agent() -> str:
     ua = os.getenv("HH_USER_AGENT", "").strip()
     # По документации hh.ru (стр. 1) запрещены домены example.com и .local
     if not ua or ".local" in ua or "example.com" in ua:
-        return "VacancyWorkHR/1.0 (xiryllih.1980@gmail.com)"
+        return "VacancyWorkHR/1.0 (hr-support@vacancywork.app)"
     return ua
 
 

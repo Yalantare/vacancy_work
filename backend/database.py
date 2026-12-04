@@ -1,11 +1,17 @@
 import os
+from pathlib import Path
 from urllib.parse import urlparse
+
 import psycopg
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-load_dotenv()
+ENV_PATH = Path(__file__).resolve().parent / ".env"
+if ENV_PATH.exists():
+    load_dotenv(ENV_PATH)
+else:
+    load_dotenv()
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",

@@ -15,9 +15,17 @@ def _reload_env() -> None:
         load_dotenv(ENV_PATH, override=True)
 
 
-def get_ai_base_url() -> str:
+def _env_first(*names: str, default: str = "") -> str:
     _reload_env()
-    raw = os.getenv("AI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+    for name in names:
+        val = os.getenv(name, "").strip()
+        if val:
+            return val
+    return default
+
+
+def get_ai_base_url() -> str:
+    raw = _env_first("AI_BASE_URL", "DOGAI_BASE_URL", default="https://api.openai.com/v1").rstrip("/")
     if raw.endswith("/chat/completions"):
         raw = raw[: -len("/chat/completions")].rstrip("/")
     if not raw.endswith("/v1"):
@@ -26,13 +34,11 @@ def get_ai_base_url() -> str:
 
 
 def get_ai_model() -> str:
-    _reload_env()
-    return os.getenv("AI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+    return _env_first("AI_MODEL", "DOGAI_MODEL", default="gpt-4o-mini") or "gpt-4o-mini"
 
 
 def get_ai_key() -> str:
-    _reload_env()
-    key = os.getenv("AI_API_KEY", "").strip()
+    key = _env_first("AI_API_KEY", "DOGAI_API_KEY")
     if not key or key == "your_ai_api_key_here":
         return ""
     return key
@@ -59,7 +65,11 @@ async def _call_llm(system_prompt: str, user_prompt: str, json_mode: bool = True
     base_url = get_ai_base_url()
     primary_model = get_ai_model()
 
-    models_to_try = [primary_model] + [m for m in FALLBACK_AI_MODELS if m != primary_model]
+    if "dogai.ru" in base_url.lower():
+        models_to_try = [primary_model] + [m for m in FALLBACK_AI_MODELS if m != primary_model]
+    else:
+        models_to_try = [primary_model]
+
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -161,7 +171,7 @@ async def analyze_vacancy(vacancy_data: dict, lang: str = "ru") -> dict:
     )
 
     if not is_ai_configured():
-        return _fallback_vacancy_analysis(vacancy_data)
+        return _fallback_vacancy_analysis(vacancy_data, lang=lang)
 
     system_prompt = (
         "Ты строгий HR-аналитик. Твоя задача — структурировать вводные по вакансии.\n"
@@ -181,7 +191,7 @@ async def analyze_vacancy(vacancy_data: dict, lang: str = "ru") -> dict:
         }
     except Exception as exc:
         print(f"[AI] Ошибка анализа вакансии, используем резервный разбор: {exc!r}")
-        return _fallback_vacancy_analysis(vacancy_data)
+        return _fallback_vacancy_analysis(vacancy_data, lang=lang)
 
 
 async def evaluate_resume(
@@ -242,8 +252,9 @@ async def evaluate_resume(
             if v:
                 merged_contacts[k] = str(v)
 
+        default_name = "Candidate" if lang == "en" else "Кандидат"
         return {
-            "full_name": preset_name or parsed.get("full_name") or "Кандидат",
+            "full_name": preset_name or parsed.get("full_name") or default_name,
             "contacts": merged_contacts,
             "score": score,
             "verdict": verdict,
@@ -402,16 +413,18 @@ def _fallback_parse_raw_vacancy(raw_text: str) -> dict:
     }
 
 
-def _fallback_vacancy_analysis(vacancy_data: dict) -> dict:
+def _fallback_vacancy_analysis(vacancy_data: dict, lang: str = "ru") -> dict:
     theses = []
     if vacancy_data.get("title"):
-        theses.append(f"Позиция: {vacancy_data['title']}")
+        prefix = "Role" if lang == "en" else "Позиция"
+        theses.append(f"{prefix}: {vacancy_data['title']}")
     for line in _split_items(vacancy_data.get("responsibilities", ""))[:4]:
         theses.append(line)
     filters = _split_items(
         f"{vacancy_data.get('requirements', '')}\n{vacancy_data.get('candidate_profile', '')}"
     )[:10]
-    return {"theses": theses or ["Ключевые задачи указаны в описании"], "filters": filters}
+    default_thesis = "Key responsibilities listed in description" if lang == "en" else "Ключевые задачи указаны в описании"
+    return {"theses": theses or [default_thesis], "filters": filters}
 
 
 def _fallback_resume_evaluation(
@@ -421,7 +434,7 @@ def _fallback_resume_evaluation(
     preset_contacts: dict | None = None,
     lang: str = "ru",
 ) -> dict:
-    filters = vacancy_data.get("ai_filters") or _fallback_vacancy_analysis(vacancy_data)["filters"]
+    filters = vacancy_data.get("ai_filters") or _fallback_vacancy_analysis(vacancy_data, lang=lang)["filters"]
     resume_lower = resume_text.lower()
 
     matched, missing = [], []
@@ -436,7 +449,8 @@ def _fallback_resume_evaluation(
     verdict = "fit" if score >= 70 else ("maybe" if score >= 45 else "reject")
 
     first_line = next((ln.strip() for ln in resume_text.splitlines() if ln.strip()), "")
-    guessed_name = preset_name or (first_line[:60] if len(first_line.split()) <= 4 else "Кандидат")
+    default_name = "Candidate" if lang == "en" else "Кандидат"
+    guessed_name = preset_name or (first_line[:60] if len(first_line.split()) <= 4 else default_name)
 
     contacts = _extract_contacts_regex(resume_text)
     for k, v in (preset_contacts or {}).items():

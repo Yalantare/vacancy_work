@@ -4,9 +4,10 @@ import os
 import xml.etree.ElementTree as ET
 import zipfile
 from contextlib import asynccontextmanager, suppress
-
+from pathlib import Path
 from urllib.parse import urlencode
 
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
@@ -20,8 +21,12 @@ import hh_service
 from database import Base, SessionLocal, engine, ensure_postgres_db_exists, get_db
 from models import Candidate, HHAuth, Vacancy, get_default_templates
 
+ENV_PATH = Path(__file__).resolve().parent / ".env"
+if ENV_PATH.exists():
+    load_dotenv(ENV_PATH)
+
 HH_AUTO_SYNC_SECONDS = int(os.getenv("HH_AUTO_SYNC_SECONDS", "120"))
-FRONTEND_URL = os.getenv("FRONTEND_URL", "http://127.0.0.1:5174").rstrip("/")
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://127.0.0.1:5173").rstrip("/")
 
 
 def ensure_schema_columns() -> None:
@@ -419,12 +424,10 @@ def update_vacancy(vacancy_id: int, payload: VacancyUpdate, db: Session = Depend
     vacancy = db.query(Vacancy).filter(Vacancy.id == vacancy_id).first()
     if not vacancy:
         raise HTTPException(status_code=404, detail="Вакансия не найдена")
-
     for field, value in payload.model_dump(exclude_unset=True).items():
         if field == "hh_vacancy_id" and value:
             value = hh_service.extract_hh_id(value) or value
         setattr(vacancy, field, value)
-
     db.commit()
     db.refresh(vacancy)
     return serialize_vacancy(vacancy, include_candidates=True)
@@ -449,7 +452,6 @@ async def reanalyze_vacancy(vacancy_id: int, lang: str = "ru", db: Session = Dep
     vacancy = db.query(Vacancy).filter(Vacancy.id == vacancy_id).first()
     if not vacancy:
         raise HTTPException(status_code=404, detail="Вакансия не найдена")
-
     analysis = await ai_service.analyze_vacancy(vacancy_to_ai_dict(vacancy), lang=lang)
     vacancy.ai_theses = analysis["theses"]
     vacancy.ai_filters = analysis["filters"]
@@ -552,7 +554,6 @@ async def upload_resume_files(
 
     if not added:
         raise HTTPException(status_code=400, detail="Не удалось извлечь текст ни из одного файла резюме")
-
     return {"added_count": len(added), "candidates": added}
 
 
@@ -561,12 +562,10 @@ async def sync_hh_responses(vacancy_id: int, lang: str = "ru", db: Session = Dep
     vacancy = db.query(Vacancy).filter(Vacancy.id == vacancy_id).first()
     if not vacancy:
         raise HTTPException(status_code=404, detail="Вакансия не найдена")
-
     try:
         added = await _sync_vacancy_from_hh(db, vacancy, lang=lang)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
     return {"added_count": len(added), "candidates": added}
 
 

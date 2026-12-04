@@ -103,6 +103,20 @@ const copiedId = ref('')
 
 let pollTimer = null
 
+function renderTemplateText(tpl, cand, vac) {
+  let result = tpl || ''
+  const vars = {
+    name: cand?.full_name || '',
+    vacancy: vac?.title || '',
+    summary: cand?.ai_summary || '',
+    matched: (cand?.matched_skills || []).join(', ')
+  }
+  for (const [k, v] of Object.entries(vars)) {
+    result = result.split(`{${k}}`).join(String(v))
+  }
+  return result.trim()
+}
+
 onMounted(async () => {
   const params = new URLSearchParams(window.location.search)
   if (params.get('hh_error')) {
@@ -436,6 +450,18 @@ async function handleSaveContacts(cand) {
 }
 
 async function setCandidateStatus(cand, status) {
+  const vac = activeVacancy.value
+  if (vac) {
+    const currentMsg = (cand.outreach_message || '').trim()
+    const inviteMsg = renderTemplateText(vac.invite_template, cand, vac)
+    const rejectMsg = renderTemplateText(vac.reject_template, cand, vac)
+    if (status === 'rejected' && (!currentMsg || currentMsg === inviteMsg) && rejectMsg) {
+      cand.outreach_message = rejectMsg
+    } else if (status === 'invited' && (!currentMsg || currentMsg === rejectMsg) && inviteMsg) {
+      cand.outreach_message = inviteMsg
+    }
+  }
+
   await runAction(`status_${status}_${cand.id}`, t.value.busyUpdateStatus, async () => {
     const updated = await api.updateCandidate(cand.id, {
       status,
@@ -541,6 +567,7 @@ function emailHref(cand) {
         <h1>{{ t.appTitle }}</h1>
         <span>{{ t.appSub }}</span>
       </div>
+
       <div class="top-right">
         <span v-if="health.hh_token_configured" class="status-pill ok">
           hh.ru: {{ health.hh_account || 'OK' }}
@@ -555,9 +582,11 @@ function emailHref(cand) {
           <span v-if="busyKey === 'hh_login'" class="spinner"></span>
           {{ t.hhConnectBtn }}
         </button>
+
         <span class="status-pill" :class="health.ai_configured ? 'ok' : 'demo'">
           {{ health.ai_configured ? t.aiOnline : t.aiDemo }}
         </span>
+
         <div class="lang-switch">
           <button :class="{ active: lang === 'ru' }" @click="setLang('ru')">RU</button>
           <button :class="{ active: lang === 'en' }" @click="setLang('en')">EN</button>
@@ -897,7 +926,7 @@ function emailHref(cand) {
                     {{ t[cand.verdict] }} · {{ cand.relevance_score }}%
                   </span>
                   <span class="chip">{{ t['status_' + cand.status] || cand.status }}</span>
-                  <span class="muted">({{ cand.source }})</span>
+                  <!-- <span class="muted">({{ cand.source }})</span> -->
                 </div>
                 <button
                   class="btn btn-danger"
@@ -914,7 +943,7 @@ function emailHref(cand) {
               <div class="row" style="margin-top: 8px">
                 <span class="muted" style="font-weight: 600">{{ t.contactsTitle }}:</span>
                 <span v-if="cand.contacts?.phone" class="chip">📞 {{ cand.contacts.phone }}</span>
-                <span v-if="cand.contacts?.email" class="chip">✉️ {{ cand.contacts.email }}</span>
+                <span v-if="cand.contacts?.email" class="chip">✉ {{ cand.contacts.email }}</span>
                 <span v-if="cand.contacts?.telegram" class="chip">TG: @{{ cand.contacts.telegram.replace(/^@/, '') }}</span>
                 <span v-if="cand.contacts?.whatsapp" class="chip">WA: {{ cand.contacts.whatsapp }}</span>
                 <a v-if="cand.contacts?.hh_url" class="chip" :href="cand.contacts.hh_url" target="_blank">hh.ru ↗</a>
@@ -951,7 +980,7 @@ function emailHref(cand) {
               <div v-if="cand.matched_skills?.length" style="margin-top: 6px">
                 <label>{{ t.matched }}</label>
                 <div class="chips">
-                  <span v-for="(s, i) in cand.matched_skills" :key="i" class="chip match">✓ {{ s }}</span>
+                  <span v-for="(s, i) in cand.matched_skills" :key="i" class="chip match">+ {{ s }}</span>
                 </div>
               </div>
 
